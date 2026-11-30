@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Arena Táctica</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<canvas id="lobbyCanvas"></canvas>
+<div id="lobby" class="hidden">
+  <div class="online"><span class="dot"></span><b id="onlineCount">0</b> en línea</div>
+  <div id="profileCard">
+    <div id="pAvatar" class="avatar"></div>
+    <div class="pinfo">
+      <b id="pName"></b>
+      <small id="pBio"></small>
+      <div class="rankline"><span id="pRank"></span><em id="pPoints"></em></div>
+      <div class="rankbar"><i id="pRankFill"></i></div>
+      <div class="pstats"><span>Victorias <b id="pWins">0</b></span><span>Derrotas <b id="pLosses">0</b></span><span>Bajas <b id="pKills">0</b></span></div>
+    </div>
+    <div class="pbtns"><button id="editProfileBtn" class="ghost">Editar perfil</button><button id="logoutBtn" class="ghost">Cerrar sesión</button></div>
+  </div>
+  <div class="lobby-panel">
+    <div id="skins"></div>
+    <button id="hudEditBtn" class="ghost">Controles / Custom HUD</button>
+  </div>
+  <div id="modes">
+    <button class="mode" data-mode="1v1">1 vs 1</button>
+    <button class="mode" data-mode="2v2">2 vs 2</button>
+    <button class="mode" data-mode="3v3">3 vs 3</button>
+    <button class="mode on" data-mode="5v5">5 vs 5</button>
+    <button class="mode" data-mode="pvp">PvP 5 vs 3</button>
+    <button class="mode ranked" data-mode="ranked">Clasificatoria</button>
+  </div>
+  <button id="playBtn">JUGAR</button>
+</div>
+
+<div id="game" class="hidden">
+  <canvas id="gameCanvas"></canvas>
+  <div id="radar"><canvas id="radarCanvas" width="140" height="140"></canvas></div>
+  <div id="topRight">
+    <div class="stat">Vivos <b id="aliveCount">1</b></div>
+    <div class="stat">Bajas <b id="killCount">0</b></div>
+    <div id="board"></div>
+  </div>
+  <div id="killFeed"></div>
+  <div id="crosshair"><i></i><i></i><i></i><i></i></div>
+  <div id="bars">
+    <div class="bar armor"><div id="armorFill"></div></div>
+    <div class="bar hp"><div id="hpFill"></div><span id="hpText">100</span></div>
+  </div>
+  <div id="ammo"><b id="ammoNow">30</b><span>/ <i id="ammoReserve">120</i></span></div>
+  <div id="hitMarker"></div>
+  <div id="deadScreen" class="hidden">ELIMINADO</div>
+  <button id="pauseBtn">II</button>
+  <div id="touchLayer">
+    <div id="stickBase"><div id="stickKnob"></div></div>
+    <button class="tbtn" data-act="fire">🔥</button>
+    <button class="tbtn" data-act="jump">⤒</button>
+    <button class="tbtn" data-act="reload">↻</button>
+  </div>
+</div>
+
+<div id="pauseMenu" class="overlay hidden">
+  <div class="menu">
+    <h2>PAUSA</h2>
+    <button id="resumeBtn">Continuar</button>
+    <button id="pauseHudBtn" class="ghost">Custom HUD</button>
+    <button id="calibToggle" class="ghost">Calibrar Arma</button>
+    <button id="lobbyBtn" class="danger">Salir al Lobby</button>
+  </div>
+</div>
+
+<div id="calibPanel" class="hidden">
+  <h3>Calibrar Arma</h3>
+  <div id="calibRows"></div>
+  <button id="calibCopy">Copiar Valores</button>
+</div>
+
+<div id="hudEditor" class="overlay hidden">
+  <div class="editor-bar">
+    <label>Botón <select id="editTarget"></select></label>
+    <label>Tamaño <input type="range" id="editSize" min="40" max="140"></label>
+    <label>Opacidad <input type="range" id="editOpacity" min="20" max="100"></label>
+    <button id="editReset" class="ghost">Restablecer</button>
+    <button id="editSave">Guardar</button>
+  </div>
+  <div id="editArea"></div>
+</div>
+
+<div id="authScreen" class="overlay">
+  <div class="card auth">
+    <h1>ARENA TÁCTICA</h1>
+    <div class="tabs"><button class="tab on" data-tab="login">Entrar</button><button class="tab" data-tab="register">Registrarme</button></div>
+    <input id="regUser" class="hidden" maxlength="14" placeholder="Nombre de jugador" autocomplete="off">
+    <input id="authEmail" type="email" placeholder="Correo" autocomplete="email">
+    <input id="authPass" type="password" placeholder="Contraseña (mínimo 6 caracteres)" autocomplete="current-password">
+    <button id="authSubmit">Entrar</button>
+    <p id="authMsg"></p>
+  </div>
+</div>
+
+<div id="profileModal" class="overlay hidden">
+  <div class="card auth">
+    <h2>Editar perfil</h2>
+    <input id="editName" maxlength="14" placeholder="Nombre de jugador" autocomplete="off">
+    <textarea id="editBio" maxlength="120" rows="3" placeholder="Descripción"></textarea>
+    <label class="file">Foto de perfil <input id="editPhoto" type="file" accept="image/*"></label>
+    <button id="editSaveProfile">Guardar</button>
+    <button id="editCancel" class="ghost">Cancelar</button>
+    <p id="profileMsg"></p>
+  </div>
+</div>
+
+<div id="queueBox" class="overlay hidden">
+  <div class="card auth">
+    <div class="spinner"></div>
+    <h2 id="queueText">Buscando partida...</h2>
+    <button id="queueCancel" class="ghost">Cancelar</button>
+  </div>
+</div>
+
+<div id="resultScreen" class="overlay hidden">
+  <div class="card auth">
+    <h1 id="resultTitle"></h1>
+    <h3 id="resultDetail"></h3>
+    <button id="resultBtn">Volver al lobby</button>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.min.js"></script>
+<script src="config.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js"></script>
+<script src="/socket.io/socket.io.js"></script>
+<script src="game.js"></script>
+</body>
+</html>
