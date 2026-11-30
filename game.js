@@ -61,20 +61,20 @@ function charStatus(msg, bad) {
 //   idle = parado | forward/backward/left/right = correr en esa dirección (visto desde el jugador)
 //   forward_left, forward_right, backward_left, backward_right = diagonales | death = muerte | jump = salto (opcional)
 //   Si falta una diagonal usa la animación recta; si falta jump, en el aire se queda en la pose de 'idle'.
-//   textures: carpeta donde están los .png del modelo (las rutas guardadas dentro del .fbx no sirven en internet).
+//   textures: carpeta donde están los .png del modelo ('' = en la raíz del repo, junto al .fbx).
 //   fallbackColor: color que se usa si las texturas no cargan.
 const characters = {
   swat: {
-    name: 'SWAT', type: 'fbx', url: 'models/Swat.fbx', height: 1.8, facing: Math.PI,   // Mixamo mira hacia +Z -> media vuelta
-    textures: 'models/textures/', fallbackColor: 0x4b5a3a,
+    name: 'SWAT', type: 'fbx', url: 'Swat.fbx', height: 1.8, facing: Math.PI,   // Mixamo mira hacia +Z -> media vuelta
+    textures: '', fallbackColor: 0x4b5a3a,
     anims: {
-      idle: 'models/anims/idle_aiming.fbx',
-      forward: 'models/anims/run_forward.fbx', backward: 'models/anims/run_backward.fbx',
-      left: 'models/anims/run_left.fbx', right: 'models/anims/run_right.fbx',
-      forward_left: 'models/anims/run_forward_left.fbx', forward_right: 'models/anims/run_forward_right.fbx',
-      backward_left: 'models/anims/run_backward_left.fbx', backward_right: 'models/anims/run_backward_right.fbx',
-      death: 'models/anims/death_from_front_headshot.fbx',
-      // jump: 'models/anims/jump.fbx',   // <- descomenta cuando tengas la animación de salto
+      idle: 'idle_aiming.fbx',
+      forward: 'run_forward.fbx', backward: 'run_backward.fbx',
+      left: 'run_left.fbx', right: 'run_right.fbx',
+      forward_left: 'run_forward_left.fbx', forward_right: 'run_forward_right.fbx',
+      backward_left: 'run_backward_left.fbx', backward_right: 'run_backward_right.fbx',
+      death: 'death_from_front_headshot.fbx',
+      // jump: 'jump.fbx',   // <- descomenta cuando tengas la animación de salto
     },
   },
   soldado: { name: 'Soldado', type: 'procedural', facing: 0 },
@@ -286,11 +286,11 @@ function loadCharacterAsset(def) {
       const manager = new THREE.LoadingManager();
       // El .fbx guarda las rutas de las texturas de la computadora donde se exportó (no sirven en internet).
       // Aquí se toma solo el nombre del archivo y se busca en la carpeta def.textures.
-      manager.setURLModifier(url => /\.(png|jpe?g|tga|bmp)(\?.*)?$/i.test(url) ? (def.textures || 'models/textures/') + url.split(/[\\/]/).pop() : url);
+      manager.setURLModifier(url => /\.(png|jpe?g|tga|bmp)(\?.*)?$/i.test(url) ? (def.textures ?? 'models/textures/') + url.split(/[\\/]/).pop() : url);
       manager.onError = url => {
         if (!/\.(png|jpe?g|tga|bmp)/i.test(url)) return;
-        console.warn('No cargó la textura:', url, '-> sube los .png a', def.textures || 'models/textures/');
-        charStatus('Faltan texturas: sube los .png a ' + (def.textures || 'models/textures/') + ' (se ve de un solo color)', true);
+        console.warn('No cargó la textura:', url, '-> sube los .png a', def.textures || 'la raiz del repo');
+        charStatus('Faltan texturas: sube los .png al repo ' + (def.textures ? 'en ' + def.textures : '(junto a ' + def.url + ')') + ' - mientras tanto se ve de un solo color', true);
         def._warn = true;
         texMissing = true;
         if (asset) paintFallback(asset, def);
@@ -302,7 +302,7 @@ function loadCharacterAsset(def) {
         let pending = keys.length;
         const one = () => {
           if (--pending > 0) return;
-          if (failed.length) { def._warn = true; charStatus('No cargaron estas animaciones (revisa models/anims/): ' + failed.join(', '), true); }
+          if (failed.length) { def._warn = true; charStatus('No cargaron estas animaciones (revisa que estén subidos al repo con ese nombre): ' + failed.join(', '), true); }
           finish(model, clips);
         };
         if (!keys.length) return finish(model, clips);
