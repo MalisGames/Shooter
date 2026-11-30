@@ -20,6 +20,23 @@ const skins = [0x3b82f6, 0xef4444, 0x22c55e, 0xf59e0b, 0xa855f7, 0x14b8a6, 0xec4
 // Muestra las hitboxes (rojo = cuerpo, amarillo = cabeza) y una flecha verde que apunta al FRENTE del personaje.
 const DEBUG = new URLSearchParams(location.search).has('debug');
 
+// Mensaje chiquito abajo a la izquierda que dice si el personaje cargó o qué falló (así no necesitas abrir la consola).
+// Si NO ves ningún mensaje que diga "Cargando SWAT..." es que el navegador sigue usando un game.js viejo.
+function charStatus(msg, bad) {
+  let el = document.getElementById('charStatus');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'charStatus';
+    el.style.cssText = 'position:fixed;left:8px;bottom:8px;z-index:60;max-width:90vw;padding:6px 10px;border-radius:8px;font:12px/1.3 monospace;background:#000c;pointer-events:none;word-break:break-word';
+    document.body.appendChild(el);
+  }
+  el.style.display = 'block';
+  el.style.color = bad ? '#fca5a5' : '#86efac';
+  el.textContent = msg;
+  clearTimeout(el._t);
+  if (!bad) el._t = setTimeout(() => { el.style.display = 'none'; }, 4000);
+}
+
 // ============ REGISTRO DE PERSONAJES ============
 // Para agregar un personaje nuevo basta con añadir una entrada aquí. Campos:
 //   type:   'procedural' (muñeco de cajas), 'glb' (Sketchfab) o 'fbx' (Mixamo)
@@ -255,11 +272,13 @@ const assetCache = {};
 function loadCharacterAsset(def) {
   if (assetCache[def.url]) return assetCache[def.url];
   const names = def.anims || {};
+  charStatus('Cargando ' + def.name + '...');
   assetCache[def.url] = new Promise((resolve, reject) => {
     // clips = { idle: AnimationClip, forward: ..., death: ... }
     const finish = (scene, clips) => {
       if (!def.rootMotion) Object.entries(clips).forEach(([k, c]) => inPlace(c, k === 'jump'));   // ver inPlace()
       resolve({ scene, clips });
+      if (!def._warn) charStatus(def.name + ' listo ✓');
     };
     if (def.type === 'fbx') {
       if (!THREE.FBXLoader) return reject(new Error('Falta FBXLoader en index.html'));
@@ -271,20 +290,26 @@ function loadCharacterAsset(def) {
       manager.onError = url => {
         if (!/\.(png|jpe?g|tga|bmp)/i.test(url)) return;
         console.warn('No cargó la textura:', url, '-> sube los .png a', def.textures || 'models/textures/');
+        charStatus('Faltan texturas: sube los .png a ' + (def.textures || 'models/textures/') + ' (se ve de un solo color)', true);
+        def._warn = true;
         texMissing = true;
         if (asset) paintFallback(asset, def);
       };
       new THREE.FBXLoader(manager).load(def.url, model => {
         asset = model;
         if (texMissing) paintFallback(model, def);
-        const keys = Object.keys(names), clips = {};
+        const keys = Object.keys(names), clips = {}, failed = [];
         let pending = keys.length;
-        const one = () => { if (--pending <= 0) finish(model, clips); };
+        const one = () => {
+          if (--pending > 0) return;
+          if (failed.length) { def._warn = true; charStatus('No cargaron estas animaciones (revisa models/anims/): ' + failed.join(', '), true); }
+          finish(model, clips);
+        };
         if (!keys.length) return finish(model, clips);
         keys.forEach(k => new THREE.FBXLoader().load(names[k], a => {
-          if (a.animations[0]) { a.animations[0].name = k; clips[k] = a.animations[0]; }
+          if (a.animations[0]) { a.animations[0].name = k; clips[k] = a.animations[0]; } else failed.push(k);
           one();
-        }, undefined, e => { console.warn('No cargó la animación', names[k], e); one(); }));
+        }, undefined, e => { console.warn('No cargó la animación', names[k], e); failed.push(k); one(); }));
       }, undefined, reject);
     } else {
       new THREE.GLTFLoader().load(def.url, gltf => {
@@ -338,6 +363,7 @@ function loadCharacterModel(group, def, color) {
   }).catch(err => {
     // Si el modelo no carga (ruta mal escrita, etc.) se usa el muñeco de cajas para no romper la partida
     console.error('No se pudo cargar el modelo', def.url, err);
+    charStatus('No cargó ' + def.name + ' (' + def.url + '): ' + ((err && err.message) || 'archivo no encontrado o dañado') + ' -> se usa el muñeco por defecto', true);
     const holder = new THREE.Group();
     const model = buildProceduralModel(color);
     holder.add(model);
