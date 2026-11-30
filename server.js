@@ -153,7 +153,11 @@ io.on('connection', socket => {
     const p = match && match.players.get(socket.id);
     if (!p || p.hp <= 0) return;
     Object.assign(p, { x: s.x, y: s.y, z: s.z, ry: s.ry });
-    socket.to(match.id).emit('state', { id: p.id, x: s.x, y: s.y, z: s.z, ry: s.ry, moving: s.moving });
+    // pitch = hacia dónde mira arriba/abajo (limitado), air = está en el aire. Los demás los usan para girar tu cabeza y animar tu salto.
+    const pitch = Math.max(-1.5, Math.min(1.5, Number(s.pitch) || 0));
+    // mx/mz = hacia dónde presiona (derecha/atrás), para que los demás vean la animación correcta (correr de lado, de espaldas...)
+    const clamp1 = v => Math.max(-1, Math.min(1, Number(v) || 0));
+    socket.to(match.id).emit('state', { id: p.id, x: s.x, y: s.y, z: s.z, ry: s.ry, pitch, air: !!s.air, mx: clamp1(s.mx), mz: clamp1(s.mz), moving: s.moving });
   });
 
 // DISPARO: el cliente dice a quién le dio (s.hit) y si fue a la cabeza. Aquí se calcula el daño real:

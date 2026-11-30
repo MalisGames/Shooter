@@ -22,7 +22,7 @@ const DEBUG = new URLSearchParams(location.search).has('debug');
 
 // ============ REGISTRO DE PERSONAJES ============
 // Para agregar un personaje nuevo basta con añadir una entrada aquí. Campos:
-//   type:   'procedural' (muñeco de cajas) o 'glb' (modelo descargado de Sketchfab)
+//   type:   'procedural' (muñeco de cajas), 'glb' (Sketchfab) o 'fbx' (Mixamo)
 //   url:    ruta del .glb (solo type 'glb'), ej. 'models/robot.glb'
 //   facing: rotación (en radianes) para que el modelo mire al FRENTE del juego.
 //           El juego usa -Z como frente. La mayoría de los .glb de Sketchfab miran hacia +Z,
@@ -30,21 +30,54 @@ const DEBUG = new URLSearchParams(location.search).has('debug');
 //           Si tu modelo se ve de espaldas pon Math.PI; si se ve al revés ya con eso, pon 0.
 //           Si mira de lado: Math.PI / 2  o  -Math.PI / 2.
 //   height: altura final en metros del personaje (se escala solo, no importa de qué tamaño venga el modelo)
-//   anims:  nombres de las animaciones del glb: { idle: 'Idle', run: 'Run' } (opcional)
+//   anims:  nombres EXACTOS de las animaciones del .glb: { idle: 'Idle', run: 'Run', jump: 'Jump' }.
+//           Se ven en la consola del navegador al cargar el personaje ('Animaciones del modelo: ...').
+//           - idle = parado, run = caminando/corriendo, jump = en el aire (dura lo que dura el salto, ver jumpTime)
+//   headBone / neckBone: nombre del hueso de la cabeza / cuello. Se buscan solos; solo ponlos si en la consola
+//           aparece el aviso 'No se encontró el hueso de la cabeza'. La cabeza sigue hacia dónde mira el jugador.
+//   jumpTime: segundos que se estira/encoge la animación de salto para durar lo mismo que el salto (0.72 por defecto)
+//   rootMotion: true = NO quitar el desplazamiento de la animación (por defecto se quita para que todo ocurra en su lugar)
+//   eye:    altura de los ojos (la cámara). Por defecto 92% de height.
 //   hitbox: ajustes opcionales { width, depth, headRatio } como fracción de la altura.
 //           Por defecto: ancho/fondo 32% de la altura, cabeza = 16% superior.
+// PERSONAJES .fbx (de Mixamo): type 'fbx'. El modelo va en url y CADA animación en su propio archivo dentro de anims:
+//   idle = parado | forward/backward/left/right = correr en esa dirección (visto desde el jugador)
+//   forward_left, forward_right, backward_left, backward_right = diagonales | death = muerte | jump = salto (opcional)
+//   Si falta una diagonal usa la animación recta; si falta jump, en el aire se queda en la pose de 'idle'.
+//   textures: carpeta donde están los .png del modelo (las rutas guardadas dentro del .fbx no sirven en internet).
+//   fallbackColor: color que se usa si las texturas no cargan.
 const characters = {
+  swat: {
+    name: 'SWAT', type: 'fbx', url: 'models/Swat.fbx', height: 1.8, facing: Math.PI,   // Mixamo mira hacia +Z -> media vuelta
+    textures: 'models/textures/', fallbackColor: 0x4b5a3a,
+    anims: {
+      idle: 'models/anims/idle_aiming.fbx',
+      forward: 'models/anims/run_forward.fbx', backward: 'models/anims/run_backward.fbx',
+      left: 'models/anims/run_left.fbx', right: 'models/anims/run_right.fbx',
+      forward_left: 'models/anims/run_forward_left.fbx', forward_right: 'models/anims/run_forward_right.fbx',
+      backward_left: 'models/anims/run_backward_left.fbx', backward_right: 'models/anims/run_backward_right.fbx',
+      death: 'models/anims/death_from_front_headshot.fbx',
+      // jump: 'models/anims/jump.fbx',   // <- descomenta cuando tengas la animación de salto
+    },
+  },
   soldado: { name: 'Soldado', type: 'procedural', facing: 0 },
   // EJEMPLO (descomenta cuando tengas el modelo en tu repo):
-  // robot: { name: 'Robot', type: 'glb', url: 'models/robot.glb', facing: Math.PI, height: 1.8, anims: { idle: 'Idle', run: 'Run' } },
+  // robot: { name: 'Robot', type: 'glb', url: 'models/robot.glb', facing: Math.PI, height: 1.8, anims: { idle: 'Idle', run: 'Run', jump: 'Jump' } },
 };
+
+// Altura de la cámara (ojos) del personaje que elegiste. La cámara se mueve junto con tu cabeza.
+function eyeHeight() {
+  const d = characters[me.char] || characters.soldado;
+  return d.eye ?? (d.type !== 'procedural' ? (d.height ?? 1.8) * 0.92 : 1.6);
+}
 // Conexión con el servidor (Render). SERVER_URL viene de config.js.
-const socket = io(typeof SERVER_URL === 'string' && SERVER_URL ? SERVER_URL : undefined);
+// transports websocket: se salta el modo 'polling' (lento) y los mensajes llegan con menos retraso
+const socket = io(typeof SERVER_URL === 'string' && SERVER_URL ? SERVER_URL : undefined, { transports: ['websocket'] });
 // remotes = los OTROS jugadores de la partida. Clave = id de socket. Cada valor guarda su modelo (group),
 // su equipo, la posición objetivo (tx,ty,tz) hacia donde se desliza suavemente y si está muerto.
 const remotes = new Map();
 // me = tus datos locales: nombre, color de skin, personaje (char), vida, armadura y bajas.
-const me = { name: '', color: Number(localStorage.getItem('skin')) || skins[0], char: characters[localStorage.getItem('char')] ? localStorage.getItem('char') : 'soldado', hp: 100, armor: 50, kills: 0, dead: false };
+const me = { name: '', color: Number(localStorage.getItem('skin')) || skins[0], char: characters[localStorage.getItem('char')] ? localStorage.getItem('char') : 'swat', hp: 100, armor: 50, kills: 0, dead: false };
 // mode: 'lobby' (menú con el muñeco girando) o 'game' (en partida).
 let mode = 'lobby';
 // myId = tu id de socket dentro de la partida. myTeam: 0 o 1. teamScore: puntos de cada equipo.
@@ -75,9 +108,13 @@ function buildProceduralModel(color) {
   };
   part(0.62, 0.72, 0.36, cloth, 0, 1.2, 0);
   part(0.66, 0.2, 0.4, dark, 0, 0.78, 0);
-  const head = part(0.34, 0.34, 0.34, skin, 0, 1.78, 0);
-  const helmet = part(0.38, 0.16, 0.38, dark, 0, 1.97, 0);
-  const visor = part(0.3, 0.1, 0.05, glass, 0, 1.8, -0.18);
+  // La cabeza completa cuelga de un pivote (en el cuello) para poder girarla arriba/abajo y a los lados
+  const headPivot = new THREE.Group();
+  headPivot.position.set(0, 1.78, 0);
+  g.add(headPivot);
+  const head = part(0.34, 0.34, 0.34, skin, 0, 0, 0, headPivot);
+  const helmet = part(0.38, 0.16, 0.38, dark, 0, 0.19, 0, headPivot);
+  const visor = part(0.3, 0.1, 0.05, glass, 0, 0.02, -0.18, headPivot);
   head.userData.head = helmet.userData.head = visor.userData.head = true;
   const limb = (w, h, mat, x, y) => {
     const pivot = new THREE.Group();
@@ -94,7 +131,7 @@ function buildProceduralModel(color) {
   };
   limbs.armL.rotation.x = limbs.armR.rotation.x = -1.1;
   part(0.08, 0.1, 0.7, dark, 0.2, 1.25, -0.5);
-  g.userData = { limbs, cloth };
+  g.userData = { limbs, cloth, headPivot };
   return g;
 }
 
@@ -122,6 +159,29 @@ function fitModel(group, holder, height) {
   const c = box.getCenter(new THREE.Vector3());
   holder.position.set(-c.x, -box.min.y, -c.z);
   return localBox(group, holder);
+}
+
+// "En su lugar": muchas animaciones (sobre todo de salto) traen el movimiento del cuerpo metido en la cadera,
+// y entonces el personaje se desplaza solo aunque el juego no lo mueva (se ve como que se recorre al saltar).
+// Aquí se congela el desplazamiento horizontal (X/Z) de la cadera/raíz; en el salto también el vertical,
+// porque la altura del salto ya la pone el juego con la física.
+function inPlace(clip, lockY) {
+  const tracks = clip.tracks.filter(t => t.name.endsWith('.position'));
+  let targets = tracks.filter(t => /(hips|pelvis|root|armature)/i.test(t.name));
+  if (!targets.length && tracks.length) {
+    // Si ningún hueso se llama cadera/raíz, se toma el que más se desplaza horizontalmente
+    const span = (t, a) => { let lo = Infinity, hi = -Infinity; for (let i = a; i < t.values.length; i += 3) { lo = Math.min(lo, t.values[i]); hi = Math.max(hi, t.values[i]); } return hi - lo; };
+    const move = t => Math.hypot(span(t, 0), span(t, 2));
+    targets = [tracks.reduce((best, t) => (move(t) > move(best) ? t : best))];
+  }
+  targets.forEach(t => {
+    const v = t.values;
+    for (let i = 0; i < v.length; i += 3) {
+      v[i] = v[0];
+      v[i + 2] = v[2];
+      if (lockY) v[i + 1] = v[1];
+    }
+  });
 }
 
 // HITBOXES: cajas invisibles que son lo único con lo que choca el disparo.
@@ -158,8 +218,8 @@ function setHitboxes(group, box, def) {
 function buildCharacter(charId, color) {
   const def = characters[charId] || characters.soldado;
   const group = new THREE.Group();
-  group.userData = { def, limbs: null, mixer: null, actions: {}, current: null, hitboxes: [], label: null, phase: Math.random() * 6 };
-  if (def.type === 'glb') {
+  group.userData = { def, limbs: null, headPivot: null, headBone: null, neckBone: null, restQ: null, mixer: null, actions: {}, state: null, hitboxes: [], label: null, phase: Math.random() * 6 };
+  if (def.type === 'glb' || def.type === 'fbx') {
     // Mientras el .glb descarga, usa una hitbox provisional para que ya se pueda disparar
     setHitboxes(group, new THREE.Box3(new THREE.Vector3(-0.3, 0, -0.3), new THREE.Vector3(0.3, 1.8, 0.3)), def);
     loadCharacterModel(group, def, color);
@@ -170,57 +230,195 @@ function buildCharacter(charId, color) {
     holder.add(model);
     group.add(holder);
     group.userData.limbs = model.userData.limbs;
+    group.userData.headPivot = model.userData.headPivot;
     setHitboxes(group, localBox(group, holder), def);
   }
   if (DEBUG) group.add(new THREE.ArrowHelper(new THREE.Vector3(0, 0, -1), new THREE.Vector3(0, 1, 0), 1.3, 0x22c55e)); // flecha verde = frente
   return group;
 }
 
+// Si las texturas no cargan, el modelo se vería negro: se pinta de un solo color para que se vea bien.
+function paintFallback(scene, def) {
+  scene.traverse(o => {
+    if (!o.isMesh) return;
+    (Array.isArray(o.material) ? o.material : [o.material]).forEach(m => {
+      m.map = null; m.normalMap = null; m.specularMap = null;
+      if (m.color) m.color.set(def.fallbackColor ?? 0x556b2f);
+      m.needsUpdate = true;
+    });
+  });
+}
+
+// Cada personaje se descarga y se lee UNA sola vez (aunque haya 10 jugadores con el mismo). Cada jugador recibe
+// una copia del modelo (SkeletonUtils.clone) y todos comparten las mismas animaciones (clips).
+const assetCache = {};
+function loadCharacterAsset(def) {
+  if (assetCache[def.url]) return assetCache[def.url];
+  const names = def.anims || {};
+  assetCache[def.url] = new Promise((resolve, reject) => {
+    // clips = { idle: AnimationClip, forward: ..., death: ... }
+    const finish = (scene, clips) => {
+      if (!def.rootMotion) Object.entries(clips).forEach(([k, c]) => inPlace(c, k === 'jump'));   // ver inPlace()
+      resolve({ scene, clips });
+    };
+    if (def.type === 'fbx') {
+      if (!THREE.FBXLoader) return reject(new Error('Falta FBXLoader en index.html'));
+      let asset = null, texMissing = false;
+      const manager = new THREE.LoadingManager();
+      // El .fbx guarda las rutas de las texturas de la computadora donde se exportó (no sirven en internet).
+      // Aquí se toma solo el nombre del archivo y se busca en la carpeta def.textures.
+      manager.setURLModifier(url => /\.(png|jpe?g|tga|bmp)(\?.*)?$/i.test(url) ? (def.textures || 'models/textures/') + url.split(/[\\/]/).pop() : url);
+      manager.onError = url => {
+        if (!/\.(png|jpe?g|tga|bmp)/i.test(url)) return;
+        console.warn('No cargó la textura:', url, '-> sube los .png a', def.textures || 'models/textures/');
+        texMissing = true;
+        if (asset) paintFallback(asset, def);
+      };
+      new THREE.FBXLoader(manager).load(def.url, model => {
+        asset = model;
+        if (texMissing) paintFallback(model, def);
+        const keys = Object.keys(names), clips = {};
+        let pending = keys.length;
+        const one = () => { if (--pending <= 0) finish(model, clips); };
+        if (!keys.length) return finish(model, clips);
+        keys.forEach(k => new THREE.FBXLoader().load(names[k], a => {
+          if (a.animations[0]) { a.animations[0].name = k; clips[k] = a.animations[0]; }
+          one();
+        }, undefined, e => { console.warn('No cargó la animación', names[k], e); one(); }));
+      }, undefined, reject);
+    } else {
+      new THREE.GLTFLoader().load(def.url, gltf => {
+        console.log('Animaciones del modelo ' + def.url + ':', gltf.animations.map(c => c.name).join(', ') || '(ninguna)');
+        const clips = {};
+        Object.entries(names).forEach(([k, n]) => { const c = gltf.animations.find(x => x.name === n); if (c) clips[k] = c; });
+        if (!clips.idle && gltf.animations[0]) clips.idle = gltf.animations[0];
+        finish(gltf.scene, clips);
+      }, undefined, reject);
+    }
+  });
+  return assetCache[def.url];
+}
+
 function loadCharacterModel(group, def, color) {
-  new THREE.GLTFLoader().load(def.url, gltf => {
+  loadCharacterAsset(def).then(asset => {
+    const u = group.userData;
+    const root = THREE.SkeletonUtils ? THREE.SkeletonUtils.clone(asset.scene) : asset.scene.clone();
+    root.traverse(o => { if (o.isMesh) { o.castShadow = true; o.frustumCulled = false; } });   // frustumCulled: evita que desaparezca al animarse
     const holder = new THREE.Group();
-    holder.rotation.y = def.facing ?? Math.PI; // corrige hacia dónde mira el modelo (ver registro 'characters')
-    holder.add(gltf.scene);
-    gltf.scene.traverse(o => { if (o.isMesh) o.castShadow = true; });
+    holder.rotation.y = def.facing ?? Math.PI;   // corrige hacia dónde mira el modelo (ver registro 'characters')
+    holder.add(root);
     group.add(holder);
     setHitboxes(group, fitModel(group, holder, def.height ?? 1.8), def);
-    if (gltf.animations.length) {
-      const u = group.userData;
-      const find = n => n && gltf.animations.find(c => c.name === n);
-      const idle = find(def.anims && def.anims.idle) || gltf.animations[0];
-      const run = find(def.anims && def.anims.run) || idle;
-      u.mixer = new THREE.AnimationMixer(gltf.scene);
-      u.actions = { idle: u.mixer.clipAction(idle), run: u.mixer.clipAction(run) };
+    // Huesos de cabeza y cuello: se giran para que los demás vean hacia dónde miras
+    const bones = [];
+    root.traverse(o => { if (o.isBone) bones.push(o); });
+    const byName = n => n && bones.find(b => b.name === n);
+    u.headBone = byName(def.headBone) || bones.find(b => /head/i.test(b.name) && !/(top|end|nub|ik)/i.test(b.name)) || null;
+    u.neckBone = byName(def.neckBone) || bones.find(b => /neck/i.test(b.name)) || null;
+    if (!u.headBone) console.warn('No se encontró el hueso de la cabeza. Huesos del modelo:', bones.map(b => b.name).join(', '), '-> pon headBone: "nombre" en characters');
+    // Si ninguna animación mueve la cabeza/cuello, se guarda su pose original para no acumular el giro cada frame
+    const clipList = Object.values(asset.clips);
+    const hasTrack = b => clipList.some(c => c.tracks.some(t => t.name === b.name + '.quaternion'));
+    u.restQ = new Map();
+    [u.headBone, u.neckBone].forEach(b => { if (b && !hasTrack(b)) u.restQ.set(b, b.quaternion.clone()); });
+    if (clipList.length) {
+      u.mixer = new THREE.AnimationMixer(root);
+      Object.entries(asset.clips).forEach(([k, c]) => { u.actions[k] = u.mixer.clipAction(c); });
+      if (u.actions.jump) {
+        const a = u.actions.jump;
+        a.setLoop(THREE.LoopOnce, 1);   // el salto se reproduce una vez y se queda en la última pose hasta aterrizar
+        a.clampWhenFinished = true;
+        a.timeScale = a.getClip().duration / (def.jumpTime ?? 0.72);   // dura lo mismo que el salto real
+      }
+      if (u.actions.death) {
+        u.actions.death.setLoop(THREE.LoopOnce, 1);   // la muerte se reproduce una vez y el cuerpo se queda en el piso
+        u.actions.death.clampWhenFinished = true;
+      }
     }
-  }, undefined, err => {
-    // Si el .glb no carga (ruta mal escrita, etc.) se usa el muñeco de cajas para no romper la partida
+  }).catch(err => {
+    // Si el modelo no carga (ruta mal escrita, etc.) se usa el muñeco de cajas para no romper la partida
     console.error('No se pudo cargar el modelo', def.url, err);
     const holder = new THREE.Group();
     const model = buildProceduralModel(color);
     holder.add(model);
     group.add(holder);
     group.userData.limbs = model.userData.limbs;
+    group.userData.headPivot = model.userData.headPivot;
     setHitboxes(group, localBox(group, holder), def);
   });
 }
 
-// Anima al personaje: piernas del muñeco de cajas, o las animaciones idle/run del .glb.
-function animateAvatar(g, t, moving, dt = 0) {
+// Objetos reutilizables para las cuentas de la cabeza (evita crear basura cada frame)
+const _qg = new THREE.Quaternion(), _qgi = new THREE.Quaternion(), _qe = new THREE.Quaternion();
+const _qw = new THREE.Quaternion(), _qb = new THREE.Quaternion(), _qp = new THREE.Quaternion(), _eu = new THREE.Euler();
+
+// Gira un hueso yawA (a los lados) y pitchA (arriba/abajo) medidos en el eje del PERSONAJE (frente = -Z, arriba = +Y),
+// sin importar cómo vengan orientados los huesos del modelo. pitchA positivo = mira hacia arriba.
+function turnBone(bone, group, yawA, pitchA) {
+  group.getWorldQuaternion(_qg);
+  _qe.setFromEuler(_eu.set(pitchA, yawA, 0, 'YXZ'));
+  _qw.copy(_qg).multiply(_qe).multiply(_qgi.copy(_qg).invert());   // el mismo giro pero en ejes del mundo
+  bone.getWorldQuaternion(_qb);
+  bone.parent.getWorldQuaternion(_qp);
+  _qw.multiply(_qb);                                               // nueva rotación del hueso en el mundo
+  bone.quaternion.copy(_qp.invert().multiply(_qw));                // convertida a rotación local del hueso
+  bone.updateWorldMatrix(false, true);
+}
+
+// La cabeza del personaje sigue hacia dónde miras: headYaw = giro a los lados respecto al cuerpo, headPitch = arriba/abajo.
+// Con modelo .glb se reparte entre cuello (40%) y cabeza (60%). Se llama DESPUÉS de la animación para que no la pise.
+function applyHeadLook(g, headYaw, headPitch) {
+  const u = g.userData;
+  if (u.headPivot) { u.headPivot.rotation.set(headPitch, headYaw, 0, 'YXZ'); return; }   // muñeco de cajas
+  if (!u.headBone) return;
+  if (u.restQ) u.restQ.forEach((q, b) => b.quaternion.copy(q));
+  if (u.neckBone && u.neckBone !== u.headBone) {
+    turnBone(u.neckBone, g, headYaw * 0.4, headPitch * 0.4);
+    turnBone(u.headBone, g, headYaw * 0.6, headPitch * 0.6);
+  } else turnBone(u.headBone, g, headYaw, headPitch);
+}
+
+// Las 8 direcciones de movimiento, en orden alrededor del jugador empezando por el frente
+const LOCO8 = ['forward', 'forward_right', 'right', 'backward_right', 'backward', 'backward_left', 'left', 'forward_left'];
+
+// mx = derecha(+)/izquierda(-), mz = atrás(+)/adelante(-): lo que el jugador presiona, relativo a hacia dónde mira.
+function locoKey(mx, mz) {
+  const a = Math.atan2(mx, -mz);   // 0 = adelante, +90° = derecha, 180° = atrás
+  return LOCO8[(Math.round(a / (Math.PI / 4)) + 8) % 8];
+}
+
+// Decide qué animación toca ahora: muerte > salto > correr (según la dirección) > parado.
+// Si el modelo no tiene alguna (ej. una diagonal), usa la más parecida que sí tenga.
+function pickState(u, st) {
+  const A = u.actions;
+  if (st.dead && A.death) return 'death';
+  if (st.air && A.jump) return 'jump';
+  if (!st.moving) return A.idle ? 'idle' : null;
+  const key = locoKey(st.mx || 0, st.mz === undefined ? -1 : st.mz);
+  const straight = key.startsWith('forward') ? 'forward' : key.startsWith('backward') ? 'backward' : key;
+  return [key, straight, 'run', 'forward', 'idle'].find(k => A[k]) || null;
+}
+
+// Anima al personaje cada frame.
+// st = { moving, air, dead, mx, mz, headYaw, headPitch }  (headYaw/headPitch: ver applyHeadLook)
+function animateAvatar(g, t, dt, st = {}) {
   const u = g.userData;
   if (u.limbs) {
-    const swing = moving ? Math.sin(t * 9 + u.phase) * 0.8 : 0;
+    const swing = st.moving && !st.air ? Math.sin(t * 9 + u.phase) * 0.8 : 0;
     u.limbs.legL.rotation.x += (swing - u.limbs.legL.rotation.x) * 0.3;
     u.limbs.legR.rotation.x += (-swing - u.limbs.legR.rotation.x) * 0.3;
   }
   if (u.mixer) {
-    u.mixer.update(dt);
-    const want = moving ? u.actions.run : u.actions.idle;
-    if (want && u.current !== want) {
-      if (u.current) u.current.fadeOut(0.2);
-      want.reset().fadeIn(0.2).play();
-      u.current = want;
+    const want = pickState(u, st);
+    if (want !== u.state) {
+      const prev = u.actions[u.state], next = u.actions[want];
+      if (prev && prev !== next) prev.fadeOut(0.15);
+      if (next && next !== prev) next.reset().fadeIn(0.15).play();
+      u.state = want;
     }
+    u.mixer.update(dt);
   }
+  applyHeadLook(g, st.dead ? 0 : (st.headYaw || 0), st.dead ? 0 : (st.headPitch || 0));
 }
 
 // Cartel con el nombre del jugador que flota sobre su cabeza (siempre mira a la cámara).
@@ -717,7 +915,9 @@ function addRemote(p) {
   group.userData.pid = p.id; // id de socket: es lo que se manda al servidor cuando le disparas
   group.position.set(p.x, p.y, p.z);
   scene.add(group);
-  remotes.set(p.id, { group, team: p.team, tx: p.x, ty: p.y, tz: p.z, ry: p.ry || 0, moving: false, dead: false });
+  // ry = hacia dónde mira (yaw), pitch = arriba/abajo, air = está en el aire.
+  // bodyYaw = hacia dónde está girado el CUERPO; lookYaw/lookPitch = mirada suavizada. La cabeza gira la diferencia.
+  remotes.set(p.id, { group, team: p.team, tx: p.x, ty: p.y, tz: p.z, ry: p.ry || 0, pitch: 0, air: false, mx: 0, mz: -1, bodyYaw: p.ry || 0, lookYaw: p.ry || 0, lookPitch: 0, moving: false, dead: false });
 }
 
 // Crea el renderer de la partida una sola vez, la primera vez que buscas partida.
@@ -805,7 +1005,7 @@ socket.on('left', id => {
 socket.on('state', s => {
   const r = remotes.get(s.id);
   if (!r) return;
-  r.tx = s.x; r.ty = s.y; r.tz = s.z; r.ry = s.ry; r.moving = s.moving;
+  r.tx = s.x; r.ty = s.y; r.tz = s.z; r.ry = s.ry; r.pitch = s.pitch || 0; r.air = !!s.air; r.mx = s.mx || 0; r.mz = s.mz === undefined ? -1 : s.mz; r.moving = s.moving;
 });
 // Alguien disparó: dibuja su trazador y reproduce el sonido según la distancia.
 socket.on('shot', s => {
@@ -825,7 +1025,11 @@ socket.on('kill', k => {
   $('killFeed').appendChild(entry);
   setTimeout(() => entry.remove(), 4000);
   const r = remotes.get(k.victim);
-  if (r) { r.dead = true; r.group.visible = false; }
+  if (r) {
+    r.dead = true;
+    if (!r.group.userData.actions.death) r.group.visible = false;   // con animación de muerte el cuerpo se queda y cae al piso
+    if (r.group.userData.label) r.group.userData.label.visible = false;
+  }
   if (k.killer === myId) { me.kills++; updateBars(); }
   teamScore = k.score;
   renderBoard();
@@ -841,7 +1045,12 @@ socket.on('respawn', s => {
     return;
   }
   const r = remotes.get(s.id);
-  if (r) { r.dead = false; r.group.visible = true; r.group.position.set(s.x, 0, s.z); r.tx = s.x; r.tz = s.z; }
+  if (r) {
+    r.dead = false;
+    r.group.visible = true;
+    if (r.group.userData.label) r.group.userData.label.visible = true;
+    r.group.position.set(s.x, 0, s.z); r.tx = s.x; r.tz = s.z;
+  }
 });
 // Fin de partida: muestra victoria/derrota y los puntos si fue clasificatoria.
 socket.on('end', r => {
@@ -856,17 +1065,50 @@ socket.on('end', r => {
 $('resultBtn').onclick = () => { $('resultScreen').classList.add('hidden'); showLobby(); loadProfile(); };
 
 // ---------- SONIDO ----------
-// Safari (iPad) crea el audio "dormido" y solo lo deja despertar dentro de un toque del usuario.
-// Antes se creaba al primer disparo y a veces quedaba dormido: por eso a veces sonaba y a veces no.
-// Ahora se despierta en cualquier toque/tecla, y si el audio se vuelve a dormir (llamada, cambiar de app) se re-despierta.
+// Problemas que había: (1) Safari/Chrome crean el audio "dormido" y solo lo despiertan con un toque del usuario;
+// (2) crear un oscilador nuevo en cada disparo es más lento y en Chrome/Android sonaba con retraso;
+// (3) en Android el altavoz "se duerme" si no suena nada y el primer sonido tarda en salir.
+// Ahora: el audio se despierta con cualquier toque/tecla, el sonido del disparo se genera UNA vez y se reproduce
+// desde memoria (rápido), el contexto pide la latencia más baja, y un tono inaudible lo mantiene despierto.
 let audioCtx = null;
+let shotBuf = null;
+let keepAlive = null;
+
+// Genera el sonido del disparo (onda cuadrada que baja de 190 a 40 Hz + un poco de ruido) y lo guarda en memoria.
+function makeShotBuffer(ctx) {
+  const sr = ctx.sampleRate, len = Math.floor(sr * 0.12);
+  const buf = ctx.createBuffer(1, len, sr);
+  const d = buf.getChannelData(0);
+  let phase = 0;
+  for (let i = 0; i < len; i++) {
+    const t = i / sr;
+    phase += Math.max(40, 190 * Math.exp(-19.5 * t)) / sr;
+    const sq = (phase % 1) < 0.5 ? 1 : -1;
+    d[i] = (sq * 0.8 + (Math.random() * 2 - 1) * 0.3 * Math.exp(-t * 90)) * Math.exp(-t * 76);
+  }
+  return buf;
+}
+
 function getAudio() {
   const AC = window.AudioContext || window.webkitAudioContext;
-  if (!audioCtx && AC) audioCtx = new AC();
-  if (audioCtx && audioCtx.state !== 'running') audioCtx.resume();
+  if (!audioCtx && AC) {
+    try { audioCtx = new AC({ latencyHint: 'interactive' }); } catch (e) { audioCtx = new AC(); }
+    audioCtx.onstatechange = () => {
+      if (audioCtx.state !== 'running') return;
+      if (!shotBuf) shotBuf = makeShotBuffer(audioCtx);
+      if (!keepAlive) {   // tono inaudible (-80 dB) que mantiene el altavoz despierto
+        const o = audioCtx.createOscillator(), gn = audioCtx.createGain();
+        gn.gain.value = 0.0001;
+        o.connect(gn).connect(audioCtx.destination);
+        o.start();
+        keepAlive = o;
+      }
+    };
+  }
+  if (audioCtx && audioCtx.state !== 'running') audioCtx.resume().catch(() => {});
   return audioCtx;
 }
-['pointerdown', 'pointerup', 'touchend', 'mousedown', 'keydown'].forEach(ev => addEventListener(ev, getAudio, { passive: true }));
+['pointerdown', 'pointerup', 'touchend', 'mousedown', 'click', 'keydown'].forEach(ev => addEventListener(ev, getAudio, { passive: true }));
 document.addEventListener('visibilitychange', () => { if (!document.hidden) getAudio(); });
 
 // dist = distancia en metros a la que se disparó (0 = disparo propio). Más lejos = más bajito, a los 70 m ya no se oye.
@@ -875,17 +1117,13 @@ function shotSound(dist = 0) {
   if (!ctx || ctx.state !== 'running') return;
   const vol = 0.1 * Math.max(0, 1 - dist / 70);
   if (vol < 0.004) return;
-  const t = ctx.currentTime;
-  const o = ctx.createOscillator();
+  if (!shotBuf || shotBuf.sampleRate !== ctx.sampleRate) shotBuf = makeShotBuffer(ctx);
+  const src = ctx.createBufferSource();
   const gn = ctx.createGain();
-  o.type = 'square';
-  o.frequency.setValueAtTime(190, t);
-  o.frequency.exponentialRampToValueAtTime(40, t + 0.08);
-  gn.gain.setValueAtTime(vol, t);
-  gn.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
-  o.connect(gn).connect(ctx.destination);
-  o.start(t);
-  o.stop(t + 0.1);
+  src.buffer = shotBuf;
+  gn.gain.value = vol;
+  src.connect(gn).connect(ctx.destination);
+  src.start();
 }
 
 // Línea amarilla corta que muestra la trayectoria de la bala.
@@ -1007,8 +1245,8 @@ function updateGame(dt, now, t) {
   kick = Math.max(0, kick - dt * 0.5);
   $('crosshair').style.setProperty('--gap', 8 + spread * 3 + (len > 0 ? 4 : 0) + 'px');
 
-  // La cámara está a 1.6 m de altura sobre tus pies
-  camera.position.set(pos.x, pos.y + 1.6, pos.z);
+  // La cámara está a la altura de los ojos de tu personaje (eyeHeight), o sea donde está su cabeza
+  camera.position.set(pos.x, pos.y + eyeHeight(), pos.z);
   camera.rotation.set(pitch, yaw, 0);
   weaponContainer.position.set(calib.px, calib.py, calib.pz + kick);
   weaponContainer.rotation.set(calib.rx, calib.ry, calib.rz);
@@ -1023,10 +1261,20 @@ function updateGame(dt, now, t) {
     p.x += (r.tx - p.x) * f;
     p.y += (r.ty - p.y) * f;
     p.z += (r.tz - p.z) * f;
-    let diff = r.ry - r.group.rotation.y;
-    diff = Math.atan2(Math.sin(diff), Math.cos(diff));
-    r.group.rotation.y += diff * f;
-    animateAvatar(r.group, t, r.moving, dt);
+    // Mirada suavizada
+    const wrap = a => Math.atan2(Math.sin(a), Math.cos(a));
+    r.lookYaw += wrap(r.ry - r.lookYaw) * f;
+    r.lookPitch += (r.pitch - r.lookPitch) * f;
+    // El cuerpo gira con la mirada si se mueve o salta; parado solo gira cuando la cabeza ya giró más de ~50°
+    // (y poco a poco se acomoda). Mientras tanto la cabeza aguanta el giro.
+    const off = wrap(r.lookYaw - r.bodyYaw);
+    const LIMIT = 0.9;
+    if (r.moving || r.air) r.bodyYaw += off * Math.min(1, dt * 10);
+    else if (Math.abs(off) > LIMIT) r.bodyYaw += (off - Math.sign(off) * LIMIT) * Math.min(1, dt * 10);
+    else r.bodyYaw += off * Math.min(1, dt * 1.5);
+    r.group.rotation.y = r.bodyYaw;
+    const headYaw = Math.max(-1.2, Math.min(1.2, wrap(r.lookYaw - r.bodyYaw)));
+    animateAvatar(r.group, t, dt, { moving: r.moving, air: r.air, dead: r.dead, mx: r.mx, mz: r.mz, headYaw, headPitch: Math.max(-1.2, Math.min(1.2, r.lookPitch)) });
   });
 
   for (let i = tracers.length - 1; i >= 0; i--) {
@@ -1040,7 +1288,7 @@ function updateGame(dt, now, t) {
 
   if (now - lastSend > 50 && myId && !me.dead) {
     lastSend = now;
-    socket.emit('state', { x: pos.x, y: pos.y, z: pos.z, ry: yaw, moving: len > 0.1 && grounded });
+    socket.emit('state', { x: pos.x, y: pos.y, z: pos.z, ry: yaw, pitch, air: !grounded, mx: Math.round(mx * 100) / 100, mz: Math.round(mz * 100) / 100, moving: len > 0.1 });
   }
   let alive = me.dead ? 0 : 1;
   remotes.forEach(r => { if (!r.dead) alive++; });
@@ -1205,7 +1453,7 @@ function loop(now) {
   if (mode === 'lobby') {
     if (!draggingLobby) lobbySpin += dt * 0.4;
     lobbyAvatar.rotation.y = lobbySpin;
-    animateAvatar(lobbyAvatar, t, false, dt);
+    animateAvatar(lobbyAvatar, t, dt);
     ring.rotation.z += dt;
     lobbyRenderer.render(lobbyScene, lobbyCam);
   } else if (renderer) updateGame(dt, now, t);
