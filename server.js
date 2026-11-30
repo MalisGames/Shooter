@@ -10,6 +10,7 @@ app.use(express.static(__dirname));
 
 const db = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_KEY);
 
+// Modos de juego: sizes = [jugadores equipo 0, jugadores equipo 1], target = bajas para ganar.
 const modes = {
   '1v1': { sizes: [1, 1], target: 10 },
   '2v2': { sizes: [2, 2], target: 15 },
@@ -18,10 +19,12 @@ const modes = {
   pvp: { sizes: [5, 3], target: 25 },
   ranked: { sizes: [3, 3], target: 20, ranked: true }
 };
+// queues = jugadores esperando por modo. matches = partidas en curso.
 const queues = Object.fromEntries(Object.keys(modes).map(k => [k, []]));
 const matches = new Map();
 let matchCounter = 0;
 
+// Punto de aparición aleatorio: equipo 0 en z = +40, equipo 1 en z = -40.
 const spawn = team => [(Math.random() - 0.5) * 60, team === 0 ? 40 : -40];
 
 function leaveQueues(socket) {
@@ -36,6 +39,7 @@ function announceQueue(mode) {
   queues[mode].forEach(e => e.socket.emit('queue', { count: queues[mode].length, needed }));
 }
 
+// Guarda en Supabase victorias/derrotas/bajas (y puntos si es clasificatoria) con la clave service_role.
 async function settle(p, won, ranked) {
   const { data } = await db.from('profiles').select('rank_points,wins,losses,kills').eq('id', p.uid).single();
   if (!data) return { delta: 0, points: 0 };
@@ -50,6 +54,7 @@ async function settle(p, won, ranked) {
   return { delta, points };
 }
 
+// Termina la partida, avisa a todos y libera la sala.
 async function finish(match, winner) {
   if (match.over) return;
   match.over = true;
@@ -66,6 +71,7 @@ async function finish(match, winner) {
   matches.delete(match.id);
 }
 
+// Arma los equipos al azar, los coloca en su base y avisa 'start' a cada jugador.
 function startMatch(mode, entries) {
   const cfg = modes[mode];
   const total = cfg.sizes[0] + cfg.sizes[1];
@@ -78,7 +84,7 @@ function startMatch(mode, entries) {
     const team = i < a ? 0 : 1;
     const [x, z] = spawn(team);
     match.players.set(e.socket.id, {
-      id: e.socket.id, uid: e.socket.data.uid, name: e.socket.data.name, color: e.color,
+      id: e.socket.id, uid: e.socket.data.uid, name: e.socket.data.name, color: e.color, char: e.char,
       team, x, y: 0, z, ry: 0, hp: 100, armor: 50, kills: 0
     });
     e.socket.data.match = match;
@@ -92,6 +98,7 @@ function startMatch(mode, entries) {
   }));
 }
 
+// Un jugador se va: si su equipo se queda sin gente, gana el otro.
 function leaveMatch(socket) {
   const match = socket.data.match;
   if (!match) return;
@@ -107,6 +114,7 @@ function leaveMatch(socket) {
   else if (alive[1] === 0) finish(match, 0);
 }
 
+// Cada segundo revisa las colas: arranca si hay jugadores suficientes, o con 2+ tras esperar 20 s.
 setInterval(() => {
   const now = Date.now();
   for (const mode of Object.keys(queues)) {
@@ -120,6 +128,7 @@ setInterval(() => {
 io.on('connection', socket => {
   io.emit('online', io.engine.clientsCount);
 
+// Verifica el token de Supabase y guarda quién es este socket (uid y nombre).
   socket.on('auth', async ({ token }) => {
     const { data, error } = await db.auth.getUser(token);
     if (error || !data.user) return socket.emit('denied', 'Sesión inválida');
@@ -129,11 +138,11 @@ io.on('connection', socket => {
     socket.data.name = prof.username;
   });
 
-  socket.on('queue', ({ mode, color }) => {
+  socket.on('queue', ({ mode, color, char }) => {
     if (!socket.data.uid) return socket.emit('denied', 'Inicia sesión para jugar');
     if (!queues[mode] || socket.data.match) return;
     leaveQueues(socket);
-    queues[mode].push({ socket, color: Number(color) || 0x3b82f6, since: Date.now() });
+    queues[mode].push({ socket, color: Number(color) || 0x3b82f6, char: String(char || 'soldado').slice(0, 24), since: Date.now() });
     announceQueue(mode);
   });
 
@@ -147,6 +156,8 @@ io.on('connection', socket => {
     socket.to(match.id).emit('state', { id: p.id, x: s.x, y: s.y, z: s.z, ry: s.ry, moving: s.moving });
   });
 
+// DISPARO: el cliente dice a quién le dio (s.hit) y si fue a la cabeza. Aquí se calcula el daño real:
+// 20 al cuerpo, 45 a la cabeza; la armadura absorbe la mitad. Al llegar a 0 de vida muere y reaparece a los 3 s.
   socket.on('shoot', s => {
     const match = socket.data.match;
     const shooter = match && match.players.get(socket.id);

@@ -1,24 +1,66 @@
+/* ====================================================================
+   ARENA TÁCTICA - game.js (cliente)
+   Todo el juego en el navegador: lobby 3D, partida en primera persona, HUD táctil,
+   login con Supabase y comunicación con server.js por Socket.IO.
+
+   CONVENCIONES IMPORTANTES
+   - Ejes 3D: X = derecha, Y = arriba, Z = atrás. El FRENTE es -Z.
+   - yaw = giro a los lados (radianes). Con yaw = 0 miras hacia -Z. Los demás ven tu modelo con rotation.y = yaw.
+   - Todos los personajes (muñeco de cajas o .glb) se construyen con buildCharacter() y su frente queda en -Z.
+   - Hitboxes: cajas invisibles (setHitboxes) calculadas de la altura del modelo. Prueba con ?debug en la URL.
+   - El servidor decide el daño; el cliente solo dice a quién le diste.
+   ==================================================================== */
 const $ = id => document.getElementById(id);
 const isTouch = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1) || (navigator.maxTouchPoints > 0 && matchMedia('(pointer: coarse)').matches);
 if (isTouch) document.body.classList.add('touch');
 
 const skins = [0x3b82f6, 0xef4444, 0x22c55e, 0xf59e0b, 0xa855f7, 0x14b8a6, 0xec4899, 0x94a3b8];
+
+// Modo debug: abre el juego con ?debug al final de la URL (ej. .../index.html?debug)
+// Muestra las hitboxes (rojo = cuerpo, amarillo = cabeza) y una flecha verde que apunta al FRENTE del personaje.
+const DEBUG = new URLSearchParams(location.search).has('debug');
+
+// ============ REGISTRO DE PERSONAJES ============
+// Para agregar un personaje nuevo basta con añadir una entrada aquí. Campos:
+//   type:   'procedural' (muñeco de cajas) o 'glb' (modelo descargado de Sketchfab)
+//   url:    ruta del .glb (solo type 'glb'), ej. 'models/robot.glb'
+//   facing: rotación (en radianes) para que el modelo mire al FRENTE del juego.
+//           El juego usa -Z como frente. La mayoría de los .glb de Sketchfab miran hacia +Z,
+//           por eso el valor por defecto de los glb es Math.PI (media vuelta).
+//           Si tu modelo se ve de espaldas pon Math.PI; si se ve al revés ya con eso, pon 0.
+//           Si mira de lado: Math.PI / 2  o  -Math.PI / 2.
+//   height: altura final en metros del personaje (se escala solo, no importa de qué tamaño venga el modelo)
+//   anims:  nombres de las animaciones del glb: { idle: 'Idle', run: 'Run' } (opcional)
+//   hitbox: ajustes opcionales { width, depth, headRatio } como fracción de la altura.
+//           Por defecto: ancho/fondo 32% de la altura, cabeza = 16% superior.
+const characters = {
+  soldado: { name: 'Soldado', type: 'procedural', facing: 0 },
+  // EJEMPLO (descomenta cuando tengas el modelo en tu repo):
+  // robot: { name: 'Robot', type: 'glb', url: 'models/robot.glb', facing: Math.PI, height: 1.8, anims: { idle: 'Idle', run: 'Run' } },
+};
+// Conexión con el servidor (Render). SERVER_URL viene de config.js.
 const socket = io(typeof SERVER_URL === 'string' && SERVER_URL ? SERVER_URL : undefined);
+// remotes = los OTROS jugadores de la partida. Clave = id de socket. Cada valor guarda su modelo (group),
+// su equipo, la posición objetivo (tx,ty,tz) hacia donde se desliza suavemente y si está muerto.
 const remotes = new Map();
-const me = { name: '', color: Number(localStorage.getItem('skin')) || skins[0], hp: 100, armor: 50, kills: 0, dead: false };
+// me = tus datos locales: nombre, color de skin, personaje (char), vida, armadura y bajas.
+const me = { name: '', color: Number(localStorage.getItem('skin')) || skins[0], char: characters[localStorage.getItem('char')] ? localStorage.getItem('char') : 'soldado', hp: 100, armor: 50, kills: 0, dead: false };
+// mode: 'lobby' (menú con el muñeco girando) o 'game' (en partida).
 let mode = 'lobby';
+// myId = tu id de socket dentro de la partida. myTeam: 0 o 1. teamScore: puntos de cada equipo.
 let myId = null;
 let paused = false;
 let myTeam = 0;
 let teamScore = [0, 0];
 let teamTarget = 0;
 
+// Entradas: keys = teclado (PC), stick = joystick táctil (-1 a 1), fireHeld = botón de disparo presionado.
 const keys = {};
 const stick = { x: 0, y: 0 };
 let fireHeld = false;
 let jumpQueued = false;
 
-function buildAvatar(color) {
+function buildProceduralModel(color) {
   const g = new THREE.Group();
   const cloth = new THREE.MeshStandardMaterial({ color, roughness: 0.7 });
   const dark = new THREE.MeshStandardMaterial({ color: 0x1f2937, roughness: 0.8 });
@@ -52,17 +94,136 @@ function buildAvatar(color) {
   };
   limbs.armL.rotation.x = limbs.armR.rotation.x = -1.1;
   part(0.08, 0.1, 0.7, dark, 0.2, 1.25, -0.5);
-  g.userData = { limbs, cloth, phase: Math.random() * 6 };
+  g.userData = { limbs, cloth };
   return g;
 }
 
-function animateAvatar(g, t, moving) {
-  const { limbs } = g.userData;
-  const swing = moving ? Math.sin(t * 9 + g.userData.phase) * 0.8 : 0;
-  limbs.legL.rotation.x += (swing - limbs.legL.rotation.x) * 0.3;
-  limbs.legR.rotation.x += (-swing - limbs.legR.rotation.x) * 0.3;
+// Caja de un objeto medida en el espacio LOCAL del grupo (como si el grupo estuviera en el origen y sin girar).
+// Así la medida no depende de dónde esté parado el jugador ni hacia dónde mire.
+function localBox(group, obj) {
+  const p = group.position.clone(), r = group.rotation.clone(), s = group.scale.clone();
+  group.position.set(0, 0, 0); group.rotation.set(0, 0, 0); group.scale.set(1, 1, 1);
+  group.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(obj);
+  group.position.copy(p); group.rotation.copy(r); group.scale.copy(s);
+  group.updateMatrixWorld(true);
+  return box;
 }
 
+// Escala el modelo a la altura pedida, lo centra en X/Z y pone los pies en y = 0.
+// Con esto cualquier modelo de Sketchfab queda del tamaño correcto sin tocar números a mano.
+function fitModel(group, holder, height) {
+  holder.scale.setScalar(1);
+  holder.position.set(0, 0, 0);
+  let box = localBox(group, holder);
+  const size = box.getSize(new THREE.Vector3());
+  if (size.y > 0) holder.scale.setScalar(height / size.y);
+  box = localBox(group, holder);
+  const c = box.getCenter(new THREE.Vector3());
+  holder.position.set(-c.x, -box.min.y, -c.z);
+  return localBox(group, holder);
+}
+
+// HITBOXES: cajas invisibles que son lo único con lo que choca el disparo.
+// Se calculan a partir de la altura real del personaje, por eso se adaptan solas a cada skin/modelo.
+// Dos cajas: cuerpo (20 de daño) y cabeza (45 de daño, la parte de arriba).
+function setHitboxes(group, box, def) {
+  const u = group.userData;
+  u.hitboxes.forEach(h => group.remove(h));
+  u.hitboxes = [];
+  const cfg = def.hitbox || {};
+  const h = box.max.y - box.min.y;
+  const headH = h * (cfg.headRatio ?? 0.16);
+  const bodyH = h - headH;
+  const bodyW = h * (cfg.width ?? 0.32);
+  const bodyD = h * (cfg.depth ?? 0.32);
+  const make = (w, hh, d, y, isHead) => {
+    const mat = DEBUG
+      ? new THREE.MeshBasicMaterial({ color: isHead ? 0xfacc15 : 0xef4444, wireframe: true })
+      : new THREE.MeshBasicMaterial({ visible: false, side: THREE.DoubleSide });
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, hh, d), mat);
+    m.position.set(0, y, 0);
+    m.userData = { owner: group, head: isHead };
+    group.add(m);
+    u.hitboxes.push(m);
+  };
+  make(bodyW, bodyH, bodyD, box.min.y + bodyH / 2, false);
+  make(bodyW * 0.7, headH, bodyD * 0.7, box.min.y + bodyH + headH / 2, true);
+  if (u.label) u.label.position.y = box.max.y + 0.5; // el nombre flota justo encima de la cabeza
+}
+
+// Construye un personaje completo. SIEMPRE devuelve un Group cuyo FRENTE es -Z
+// (igual que la cámara con yaw = 0), así el juego solo rota el grupo con rotation.y = yaw
+// y el personaje mira hacia donde apunta el jugador.
+function buildCharacter(charId, color) {
+  const def = characters[charId] || characters.soldado;
+  const group = new THREE.Group();
+  group.userData = { def, limbs: null, mixer: null, actions: {}, current: null, hitboxes: [], label: null, phase: Math.random() * 6 };
+  if (def.type === 'glb') {
+    // Mientras el .glb descarga, usa una hitbox provisional para que ya se pueda disparar
+    setHitboxes(group, new THREE.Box3(new THREE.Vector3(-0.3, 0, -0.3), new THREE.Vector3(0.3, 1.8, 0.3)), def);
+    loadCharacterModel(group, def, color);
+  } else {
+    const holder = new THREE.Group();
+    holder.rotation.y = def.facing ?? 0;
+    const model = buildProceduralModel(color);
+    holder.add(model);
+    group.add(holder);
+    group.userData.limbs = model.userData.limbs;
+    setHitboxes(group, localBox(group, holder), def);
+  }
+  if (DEBUG) group.add(new THREE.ArrowHelper(new THREE.Vector3(0, 0, -1), new THREE.Vector3(0, 1, 0), 1.3, 0x22c55e)); // flecha verde = frente
+  return group;
+}
+
+function loadCharacterModel(group, def, color) {
+  new THREE.GLTFLoader().load(def.url, gltf => {
+    const holder = new THREE.Group();
+    holder.rotation.y = def.facing ?? Math.PI; // corrige hacia dónde mira el modelo (ver registro 'characters')
+    holder.add(gltf.scene);
+    gltf.scene.traverse(o => { if (o.isMesh) o.castShadow = true; });
+    group.add(holder);
+    setHitboxes(group, fitModel(group, holder, def.height ?? 1.8), def);
+    if (gltf.animations.length) {
+      const u = group.userData;
+      const find = n => n && gltf.animations.find(c => c.name === n);
+      const idle = find(def.anims && def.anims.idle) || gltf.animations[0];
+      const run = find(def.anims && def.anims.run) || idle;
+      u.mixer = new THREE.AnimationMixer(gltf.scene);
+      u.actions = { idle: u.mixer.clipAction(idle), run: u.mixer.clipAction(run) };
+    }
+  }, undefined, err => {
+    // Si el .glb no carga (ruta mal escrita, etc.) se usa el muñeco de cajas para no romper la partida
+    console.error('No se pudo cargar el modelo', def.url, err);
+    const holder = new THREE.Group();
+    const model = buildProceduralModel(color);
+    holder.add(model);
+    group.add(holder);
+    group.userData.limbs = model.userData.limbs;
+    setHitboxes(group, localBox(group, holder), def);
+  });
+}
+
+// Anima al personaje: piernas del muñeco de cajas, o las animaciones idle/run del .glb.
+function animateAvatar(g, t, moving, dt = 0) {
+  const u = g.userData;
+  if (u.limbs) {
+    const swing = moving ? Math.sin(t * 9 + u.phase) * 0.8 : 0;
+    u.limbs.legL.rotation.x += (swing - u.limbs.legL.rotation.x) * 0.3;
+    u.limbs.legR.rotation.x += (-swing - u.limbs.legR.rotation.x) * 0.3;
+  }
+  if (u.mixer) {
+    u.mixer.update(dt);
+    const want = moving ? u.actions.run : u.actions.idle;
+    if (want && u.current !== want) {
+      if (u.current) u.current.fadeOut(0.2);
+      want.reset().fadeIn(0.2).play();
+      u.current = want;
+    }
+  }
+}
+
+// Cartel con el nombre del jugador que flota sobre su cabeza (siempre mira a la cámara).
 function nameSprite(text, color = '#fff') {
   const c = document.createElement('canvas');
   c.width = 256; c.height = 64;
@@ -81,6 +242,7 @@ function nameSprite(text, color = '#fff') {
   return s;
 }
 
+// ---------- LOBBY: escena 3D del menú (plataforma con el muñeco girando) ----------
 const lobbyRenderer = new THREE.WebGLRenderer({ canvas: $('lobbyCanvas'), antialias: true });
 lobbyRenderer.setPixelRatio(Math.min(devicePixelRatio, isTouch ? 1.5 : 2));
 const lobbyScene = new THREE.Scene();
@@ -102,6 +264,7 @@ const ring = new THREE.Mesh(new THREE.TorusGeometry(1.42, 0.03, 8, 64), new THRE
 ring.rotation.x = Math.PI / 2;
 ring.position.y = 0.08;
 lobbyScene.add(ring);
+// lobbySpin = ángulo del muñeco del lobby. Empieza en PI para que se vea de frente (su frente es -Z y la cámara está en +Z).
 let lobbyAvatar = null;
 let lobbySpin = Math.PI;
 let draggingLobby = false;
@@ -109,7 +272,7 @@ let lastDragX = 0;
 
 function refreshLobbyAvatar() {
   if (lobbyAvatar) lobbyScene.remove(lobbyAvatar);
-  lobbyAvatar = buildAvatar(me.color);
+  lobbyAvatar = buildCharacter(me.char, me.color);
   lobbyAvatar.position.y = 0.08;
   lobbyScene.add(lobbyAvatar);
 }
@@ -140,24 +303,33 @@ addEventListener('pointerup', () => { draggingLobby = false; });
 
 socket.on('online', n => { $('onlineCount').textContent = n; });
 
+// ---------- JUEGO: escena 3D de la partida ----------
+// Ejes: X = derecha, Y = arriba, Z = hacia ATRÁS. El frente de la cámara y de los personajes es -Z.
 const scene = new THREE.Scene();
+// Cámara en primera persona. Orden YXZ: primero gira a los lados (yaw) y luego arriba/abajo (pitch).
 const camera = new THREE.PerspectiveCamera(75, 1, 0.05, 200);
 camera.rotation.order = 'YXZ';
 scene.add(camera);
 let renderer = null;
+// surfaces = zonas donde se puede pararse (altura del suelo/bloques/rampas). solids = objetos que frenan las balas.
 const surfaces = [];
 const solids = [];
+// pos = TU posición (en los pies). yaw = hacia dónde miras a los lados. pitch = arriba/abajo. vy = velocidad vertical.
 const pos = new THREE.Vector3(0, 0, 0);
 let yaw = 0, pitch = 0, vy = 0, grounded = true;
+// Estado del arma: balas en cargador, reserva, recarga en curso, dispersión (spread) y retroceso visual (kick).
 let ammo = 30, reserve = 120, reloading = false, spread = 0, kick = 0, lastShot = 0, lastSend = 0;
+// El arma que ves en tu pantalla (hija de la cámara). Se puede reemplazar con un .glb con loadExternalWeapon().
 const weaponContainer = new THREE.Group();
 weaponContainer.name = 'weaponContainer';
 let weaponMixer = null;
 let weaponActions = {};
+// calib = posición/rotación/escala del arma en pantalla. Se ajusta en vivo con el menú 'Calibrar Arma'.
 const calib = { px: 0.28, py: -0.26, pz: -0.55, rx: 0, ry: 0, rz: 0, s: 1 };
 const tracers = [];
 const ray = new THREE.Raycaster();
 
+// Dibuja la textura del piso con ruido (no usa imágenes).
 function groundTexture() {
   const c = document.createElement('canvas');
   c.width = c.height = 256;
@@ -178,6 +350,7 @@ function groundTexture() {
   return t;
 }
 
+// Devuelve la altura del suelo en (x,z): 0 en piso, o la altura de un bloque/rampa.
 function groundAt(x, z) {
   let g = 0;
   for (const s of surfaces) {
@@ -189,6 +362,7 @@ function groundAt(x, z) {
   return g;
 }
 
+// Crea un bloque sólido (pared/caja) que se puede pisar y que tapa las balas.
 function addBlock(x, z, w, d, h, color, metal = 0) {
   const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), new THREE.MeshStandardMaterial({ color, roughness: 0.65, metalness: metal }));
   m.position.set(x, h / 2, z);
@@ -198,6 +372,7 @@ function addBlock(x, z, w, d, h, color, metal = 0) {
   surfaces.push({ x0: x - w / 2, x1: x + w / 2, z0: z - d / 2, z1: z + d / 2, height: () => h });
 }
 
+// Crea una rampa caminable. dir indica hacia qué lado sube.
 function addRamp(x0, x1, z0, z1, dir, h) {
   const len = x1 - x0;
   const wid = z1 - z0;
@@ -218,6 +393,7 @@ function addRamp(x0, x1, z0, z1, dir, h) {
   });
 }
 
+// Construye el mapa: luces, piso, paredes del borde, plataformas con rampas, muros y cajas.
 function buildWorld() {
   scene.background = new THREE.Color(0x93a8bd);
   scene.fog = new THREE.Fog(0x93a8bd, 25, 110);
@@ -250,6 +426,7 @@ function buildWorld() {
   [[-9, 0], [9, 0], [0, 14], [0, -14]].forEach(([x, z]) => addBlock(x, z, 1, 1, 3.2, 0x44403c));
 }
 
+// Arma por defecto hecha de cajas (se muestra si no cargas un .glb).
 function buildWeapon() {
   const body = new THREE.MeshStandardMaterial({ color: 0x111827, metalness: 0.7, roughness: 0.35 });
   const trim = new THREE.MeshStandardMaterial({ color: 0x6b7280, metalness: 0.8, roughness: 0.3 });
@@ -269,6 +446,7 @@ function buildWeapon() {
   weaponContainer.add(rifle);
 }
 
+// Cambia el arma por un modelo .glb (ej. de Sketchfab). Si trae animaciones, reproduce la primera.
 function loadExternalWeapon(glbUrl) {
   return new Promise((resolve, reject) => {
     new THREE.GLTFLoader().load(glbUrl, gltf => {
@@ -286,6 +464,7 @@ function loadExternalWeapon(glbUrl) {
   });
 }
 
+// Panel de calibración: cada fila es un slider que mueve/gira/escala el arma.
 const calibDefs = [['Pos X', 'px', -2, 2, 0.005], ['Pos Y', 'py', -2, 2, 0.005], ['Pos Z', 'pz', -3, 1, 0.005], ['Rot X', 'rx', -3.14, 3.14, 0.01], ['Rot Y', 'ry', -3.14, 3.14, 0.01], ['Rot Z', 'rz', -3.14, 3.14, 0.01], ['Escala', 's', 0.05, 4, 0.01]];
 calibDefs.forEach(([label, key, min, max, step]) => {
   const row = document.createElement('label');
@@ -305,6 +484,8 @@ $('calibCopy').onclick = () => {
   });
 };
 
+// ---------- HUD personalizable (botones táctiles) ----------
+// Posiciones en % de pantalla y tamaño en px. Se guardan en localStorage.
 const hudDefaults = {
   stick: { x: 14, y: 74, s: 130, o: 100 },
   fire: { x: 88, y: 70, s: 84, o: 90 },
@@ -399,6 +580,7 @@ $('editSave').onclick = () => {
 $('hudEditBtn').onclick = () => openEditor('lobby');
 $('pauseHudBtn').onclick = () => { $('pauseMenu').classList.add('hidden'); openEditor('pause'); };
 
+// Joystick izquierdo: mueve al personaje.
 const stickBase = $('stickBase');
 let stickPointer = null;
 function moveStick(e) {
@@ -435,6 +617,7 @@ document.querySelectorAll('.tbtn[data-act]').forEach(b => {
   b.addEventListener('pointercancel', up);
 });
 
+// Mirar: arrastrar el dedo (en la parte libre de la pantalla) o mover el mouse gira la cámara.
 let lookPointer = null;
 let lookX = 0, lookY = 0;
 $('gameCanvas').addEventListener('pointerdown', e => {
@@ -453,6 +636,7 @@ const endLook = e => { if (e.pointerId === lookPointer) lookPointer = null; };
 $('gameCanvas').addEventListener('pointerup', endLook);
 $('gameCanvas').addEventListener('pointercancel', endLook);
 
+// Teclado: Espacio = saltar, R = recargar, WASD = mover, Shift = correr.
 addEventListener('keydown', e => {
   keys[e.code] = true;
   if (mode !== 'game' || paused) return;
@@ -478,6 +662,7 @@ document.addEventListener('pointerlockchange', () => {
   if (mode === 'game' && !isTouch && !document.pointerLockElement && !paused && $('hudEditor').classList.contains('hidden')) openPause();
 });
 
+// Pausa: libera el mouse y muestra el menú.
 function openPause() {
   paused = true;
   fireHeld = false;
@@ -492,6 +677,7 @@ function closePause() {
 }
 $('pauseBtn').onclick = openPause;
 $('resumeBtn').onclick = closePause;
+// Vuelve al menú principal y limpia a los jugadores remotos.
 function showLobby() {
   paused = false;
   mode = 'lobby';
@@ -507,6 +693,7 @@ function showLobby() {
 }
 $('lobbyBtn').onclick = () => { socket.emit('leave'); showLobby(); };
 
+// Actualiza barras de vida/armadura, munición y bajas en pantalla.
 function updateBars() {
   $('hpFill').style.width = me.hp + '%';
   $('hpText').textContent = Math.max(0, me.hp);
@@ -520,16 +707,20 @@ function renderBoard() {
   $('board').innerHTML = `<div><span>Aliados</span><b>${teamScore[myTeam]}</b></div><div><span>Enemigos</span><b>${teamScore[1 - myTeam]}</b></div><div><span>Meta</span><b>${teamTarget}</b></div>`;
 }
 
+// Crea el modelo de otro jugador. Su hitbox va dentro del modelo (userData.hitboxes).
 function addRemote(p) {
   if (remotes.has(p.id)) return;
-  const group = buildAvatar(p.color);
-  group.add(nameSprite(p.name, p.team === myTeam ? '#4ade80' : '#f87171'));
+  const group = buildCharacter(p.char, p.color);
+  const label = nameSprite(p.name, p.team === myTeam ? '#4ade80' : '#f87171');
+  group.add(label);
+  group.userData.label = label;
+  group.userData.pid = p.id; // id de socket: es lo que se manda al servidor cuando le disparas
   group.position.set(p.x, p.y, p.z);
-  group.traverse(o => { if (o.isMesh) o.userData.pid = p.id; });
   scene.add(group);
   remotes.set(p.id, { group, team: p.team, tx: p.x, ty: p.y, tz: p.z, ry: p.ry || 0, moving: false, dead: false });
 }
 
+// Crea el renderer de la partida una sola vez, la primera vez que buscas partida.
 function setupGame() {
   if (renderer) return;
   renderer = new THREE.WebGLRenderer({ canvas: $('gameCanvas'), antialias: true });
@@ -556,6 +747,7 @@ function resize() {
 addEventListener('resize', resize);
 resize();
 
+// Selector de modo (1v1, 2v2, ..., clasificatoria).
 let selectedMode = '5v5';
 document.querySelectorAll('.mode').forEach(b => {
   b.onclick = () => {
@@ -564,16 +756,18 @@ document.querySelectorAll('.mode').forEach(b => {
   };
 });
 
+// JUGAR: pide al servidor entrar a la cola. Manda modo, color y personaje.
 $('playBtn').onclick = () => {
   setupGame();
   $('queueText').textContent = 'Buscando partida...';
   $('queueBox').classList.remove('hidden');
-  socket.emit('queue', { mode: selectedMode, color: me.color });
+  socket.emit('queue', { mode: selectedMode, color: me.color, char: me.char });
 };
 $('queueCancel').onclick = () => { socket.emit('cancel'); $('queueBox').classList.add('hidden'); };
 socket.on('queue', q => { $('queueText').textContent = `Buscando partida ${q.count}/${q.needed}`; });
 socket.on('denied', msg => { $('queueText').textContent = msg; });
 
+// El servidor encontró partida: llegan los jugadores, tu equipo y la meta. Coloca a todos y empieza.
 socket.on('start', data => {
   myId = data.id;
   myTeam = data.team;
@@ -607,19 +801,24 @@ socket.on('left', id => {
   if (r) scene.remove(r.group);
   remotes.delete(id);
 });
+// Posición de otro jugador (llega ~20 veces por segundo). Se guarda como objetivo y el modelo se desliza hacia ahí.
 socket.on('state', s => {
   const r = remotes.get(s.id);
   if (!r) return;
   r.tx = s.x; r.ty = s.y; r.tz = s.z; r.ry = s.ry; r.moving = s.moving;
 });
+// Alguien disparó: dibuja su trazador y reproduce el sonido según la distancia.
 socket.on('shot', s => {
+  shotSound(Math.hypot(s.o[0] - pos.x, s.o[1] - pos.y, s.o[2] - pos.z));
   addTracer(new THREE.Vector3(s.o[0], s.o[1] - 0.3, s.o[2]), new THREE.Vector3(s.o[0] + s.d[0] * 70, s.o[1] + s.d[1] * 70, s.o[2] + s.d[2] * 70));
 });
+// Te hirieron: el servidor manda tu vida y armadura nuevas.
 socket.on('hurt', s => {
   me.hp = s.hp; me.armor = s.armor;
   if (me.hp <= 0) { me.dead = true; $('deadScreen').classList.remove('hidden'); }
   updateBars();
 });
+// Alguien murió: aviso en pantalla, se oculta al muerto y se actualiza el marcador.
 socket.on('kill', k => {
   const entry = document.createElement('div');
   entry.textContent = `${k.killerName} ▸ ${k.victimName}`;
@@ -631,6 +830,7 @@ socket.on('kill', k => {
   teamScore = k.score;
   renderBoard();
 });
+// Reaparición (3 s después de morir) en la base de su equipo.
 socket.on('respawn', s => {
   if (s.id === myId) {
     pos.set(s.x, groundAt(s.x, s.z), s.z);
@@ -643,6 +843,7 @@ socket.on('respawn', s => {
   const r = remotes.get(s.id);
   if (r) { r.dead = false; r.group.visible = true; r.group.position.set(s.x, 0, s.z); r.tx = s.x; r.tz = s.z; }
 });
+// Fin de partida: muestra victoria/derrota y los puntos si fue clasificatoria.
 socket.on('end', r => {
   paused = true;
   fireHeld = false;
@@ -654,28 +855,47 @@ socket.on('end', r => {
 });
 $('resultBtn').onclick = () => { $('resultScreen').classList.add('hidden'); showLobby(); loadProfile(); };
 
+// ---------- SONIDO ----------
+// Safari (iPad) crea el audio "dormido" y solo lo deja despertar dentro de un toque del usuario.
+// Antes se creaba al primer disparo y a veces quedaba dormido: por eso a veces sonaba y a veces no.
+// Ahora se despierta en cualquier toque/tecla, y si el audio se vuelve a dormir (llamada, cambiar de app) se re-despierta.
 let audioCtx = null;
-function shotSound() {
-  audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-  const t = audioCtx.currentTime;
-  const o = audioCtx.createOscillator();
-  const g = audioCtx.createGain();
+function getAudio() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!audioCtx && AC) audioCtx = new AC();
+  if (audioCtx && audioCtx.state !== 'running') audioCtx.resume();
+  return audioCtx;
+}
+['pointerdown', 'pointerup', 'touchend', 'mousedown', 'keydown'].forEach(ev => addEventListener(ev, getAudio, { passive: true }));
+document.addEventListener('visibilitychange', () => { if (!document.hidden) getAudio(); });
+
+// dist = distancia en metros a la que se disparó (0 = disparo propio). Más lejos = más bajito, a los 70 m ya no se oye.
+function shotSound(dist = 0) {
+  const ctx = getAudio();
+  if (!ctx || ctx.state !== 'running') return;
+  const vol = 0.1 * Math.max(0, 1 - dist / 70);
+  if (vol < 0.004) return;
+  const t = ctx.currentTime;
+  const o = ctx.createOscillator();
+  const gn = ctx.createGain();
   o.type = 'square';
   o.frequency.setValueAtTime(190, t);
   o.frequency.exponentialRampToValueAtTime(40, t + 0.08);
-  g.gain.setValueAtTime(0.1, t);
-  g.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
-  o.connect(g).connect(audioCtx.destination);
+  gn.gain.setValueAtTime(vol, t);
+  gn.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
+  o.connect(gn).connect(ctx.destination);
   o.start(t);
   o.stop(t + 0.1);
 }
 
+// Línea amarilla corta que muestra la trayectoria de la bala.
 function addTracer(a, b) {
   const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([a, b]), new THREE.LineBasicMaterial({ color: 0xfde68a, transparent: true }));
   scene.add(line);
   tracers.push({ line, life: 0.07 });
 }
 
+// Recarga: tarda 1.6 s y rellena el cargador desde la reserva.
 function reload() {
   if (reloading || ammo === 30 || reserve <= 0 || me.dead) return;
   reloading = true;
@@ -688,6 +908,8 @@ function reload() {
   }, 1600);
 }
 
+// DISPARO. Lanza un rayo desde la cámara hacia donde apuntas; si choca con la hitbox de un enemigo
+// se manda su id al servidor, que es quien calcula el daño (20 cuerpo, 45 cabeza).
 function fire(now) {
   if (me.dead || reloading || now - lastShot < 110) return;
   if (ammo <= 0) { reload(); return; }
@@ -704,14 +926,18 @@ function fire(now) {
   dir.normalize();
   ray.set(origin, dir);
   ray.far = 120;
-  const targets = solids.concat([...remotes.values()].filter(r => !r.dead && r.team !== myTeam).map(r => r.group));
-  const hit = ray.intersectObjects(targets, true)[0];
+  ray.camera = camera;
+  // Objetivos del rayo: paredes/suelo (para que las paredes tapen) + SOLO las hitboxes de los enemigos vivos.
+  // Antes se le disparaba al modelo completo, que incluye el cartel del nombre (Sprite); en three.js un Sprite
+  // necesita ray.camera y sin eso lanzaba un error que cortaba la función antes de enviar el disparo al servidor.
+  const enemyBoxes = [...remotes.values()].filter(r => !r.dead && r.team !== myTeam).flatMap(r => r.group.userData.hitboxes);
+  const hit = ray.intersectObjects(solids.concat(enemyBoxes), true)[0];
   let hitId = null, head = false;
   let end = origin.clone().addScaledVector(dir, 80);
   if (hit) {
     end = hit.point;
-    if (hit.object.userData.pid) {
-      hitId = hit.object.userData.pid;
+    if (hit.object.userData.owner) {
+      hitId = hit.object.userData.owner.userData.pid;
       head = !!hit.object.userData.head;
       $('hitMarker').classList.add('on');
       setTimeout(() => $('hitMarker').classList.remove('on'), 90);
@@ -723,6 +949,7 @@ function fire(now) {
   updateBars();
 }
 
+// Radar circular: puntos azules = aliados, rojos = enemigos, rotado según hacia dónde miras.
 function drawRadar() {
   const c = $('radarCanvas').getContext('2d');
   c.clearRect(0, 0, 140, 140);
@@ -744,6 +971,7 @@ function drawRadar() {
   c.beginPath(); c.moveTo(70, 62); c.lineTo(65, 76); c.lineTo(75, 76); c.closePath(); c.fill();
 }
 
+// Colisión: no deja avanzar si el siguiente punto es un bloque más alto de 0.55 m (se puede subir escalones pequeños).
 function tryMove(nx, nz) {
   const r = 0.3;
   const pts = [[0, 0], [r, 0], [-r, 0], [0, r], [0, -r]];
@@ -752,6 +980,8 @@ function tryMove(nx, nz) {
   return top <= pos.y + 0.55;
 }
 
+// Se ejecuta cada frame durante la partida: movimiento, salto/gravedad, disparo, cámara, arma,
+// suavizado de jugadores remotos, envío de tu posición al servidor y dibujo de la escena.
 function updateGame(dt, now, t) {
   const active = !paused && !me.dead;
   let mx = active ? (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0) + stick.x : 0;
@@ -759,6 +989,7 @@ function updateGame(dt, now, t) {
   const len = Math.hypot(mx, mz);
   if (len > 1) { mx /= len; mz /= len; }
   const speed = keys.ShiftLeft ? 7.5 : 5;
+  // Convierte W/A/S/D o el joystick (relativos a donde miras) en movimiento en X/Z del mundo usando yaw
   const dx = (Math.cos(yaw) * mx + Math.sin(yaw) * mz) * speed * dt;
   const dz = (-Math.sin(yaw) * mx + Math.cos(yaw) * mz) * speed * dt;
   const nx = Math.max(-48.5, Math.min(48.5, pos.x + dx));
@@ -776,6 +1007,7 @@ function updateGame(dt, now, t) {
   kick = Math.max(0, kick - dt * 0.5);
   $('crosshair').style.setProperty('--gap', 8 + spread * 3 + (len > 0 ? 4 : 0) + 'px');
 
+  // La cámara está a 1.6 m de altura sobre tus pies
   camera.position.set(pos.x, pos.y + 1.6, pos.z);
   camera.rotation.set(pitch, yaw, 0);
   weaponContainer.position.set(calib.px, calib.py, calib.pz + kick);
@@ -783,6 +1015,8 @@ function updateGame(dt, now, t) {
   weaponContainer.scale.setScalar(calib.s);
   if (weaponMixer) weaponMixer.update(dt);
 
+  // Jugadores remotos: se deslizan hacia la última posición recibida y giran con rotation.y = su yaw
+  // (como su frente es -Z, el modelo queda mirando hacia donde apunta ese jugador)
   remotes.forEach(r => {
     const p = r.group.position;
     const f = Math.min(1, dt * 12);
@@ -792,7 +1026,7 @@ function updateGame(dt, now, t) {
     let diff = r.ry - r.group.rotation.y;
     diff = Math.atan2(Math.sin(diff), Math.cos(diff));
     r.group.rotation.y += diff * f;
-    animateAvatar(r.group, t, r.moving);
+    animateAvatar(r.group, t, r.moving, dt);
   });
 
   for (let i = tracers.length - 1; i >= 0; i--) {
@@ -815,9 +1049,11 @@ function updateGame(dt, now, t) {
   renderer.render(scene, camera);
 }
 
+// ---------- CUENTAS Y PERFIL (Supabase) ----------
 const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 let session = null;
 let profile = null;
+// Rangos por puntos de clasificatoria: [nombre, puntos mínimos, color].
 const ranks = [['Bronce', 0, '#b45309'], ['Plata', 100, '#94a3b8'], ['Oro', 250, '#facc15'], ['Platino', 450, '#22d3ee'], ['Diamante', 700, '#a78bfa'], ['Élite', 1000, '#f43f5e']];
 
 function rankOf(points) {
@@ -850,6 +1086,7 @@ async function loadProfile() {
   if (data) { profile = data; renderProfile(); }
 }
 
+// Entra al lobby con la sesión iniciada y avisa al servidor quién eres (token).
 async function enter(s) {
   session = s;
   await loadProfile();
@@ -881,6 +1118,7 @@ function authText(m) {
   return hit ? hit[1] : m;
 }
 
+// Login o registro con correo y contraseña.
 async function submitAuth() {
   const email = $('authEmail').value.trim();
   const password = $('authPass').value;
@@ -914,6 +1152,7 @@ $('logoutBtn').onclick = async () => {
   $('authScreen').classList.remove('hidden');
 };
 
+// Editar perfil: nombre, descripción y foto (se sube al bucket 'avatars' de Supabase).
 let newPhoto = null;
 $('editProfileBtn').onclick = () => {
   $('editName').value = profile.username;
@@ -944,6 +1183,7 @@ $('editSaveProfile').onclick = async () => {
   socket.emit('auth', { token: session.access_token });
 };
 
+// Cada vez que el socket se (re)conecta se vuelve a identificar con el token de Supabase.
 socket.on('connect', async () => {
   const { data } = await sb.auth.getSession();
   if (data.session) socket.emit('auth', { token: data.session.access_token });
@@ -955,6 +1195,7 @@ document.addEventListener('touchmove', e => {
   if (mode === 'game' && !e.target.closest('#calibPanel')) e.preventDefault();
 }, { passive: false });
 
+// Bucle principal: en el lobby gira el muñeco; en partida llama a updateGame().
 let lastFrame = performance.now();
 function loop(now) {
   requestAnimationFrame(loop);
@@ -964,6 +1205,7 @@ function loop(now) {
   if (mode === 'lobby') {
     if (!draggingLobby) lobbySpin += dt * 0.4;
     lobbyAvatar.rotation.y = lobbySpin;
+    animateAvatar(lobbyAvatar, t, false, dt);
     ring.rotation.z += dt;
     lobbyRenderer.render(lobbyScene, lobbyCam);
   } else if (renderer) updateGame(dt, now, t);
