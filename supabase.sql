@@ -18,11 +18,15 @@ create policy "editar perfil propio" on public.profiles for update using (auth.u
 revoke update on public.profiles from authenticated, anon;
 grant update (username, bio, avatar_url) on public.profiles to authenticated;
 
-create function public.crear_perfil() returns trigger
+create or replace function public.crear_perfil() returns trigger
 language plpgsql security definer set search_path = public as $$
+declare base text := coalesce(nullif(new.raw_user_meta_data->>'username', ''), split_part(new.email, '@', 1));
 begin
-  insert into public.profiles (id, username)
-  values (new.id, coalesce(nullif(new.raw_user_meta_data->>'username', ''), split_part(new.email, '@', 1)));
+  begin
+    insert into public.profiles (id, username) values (new.id, base);
+  exception when unique_violation then
+    insert into public.profiles (id, username) values (new.id, left(base, 10) || floor(random() * 9000 + 1000)::int);
+  end;
   return new;
 end $$;
 

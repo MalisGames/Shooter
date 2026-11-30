@@ -3,7 +3,7 @@ const isTouch = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || (naviga
 if (isTouch) document.body.classList.add('touch');
 
 const skins = [0x3b82f6, 0xef4444, 0x22c55e, 0xf59e0b, 0xa855f7, 0x14b8a6, 0xec4899, 0x94a3b8];
-const socket = io();
+const socket = io(typeof SERVER_URL === 'string' && SERVER_URL ? SERVER_URL : undefined);
 const remotes = new Map();
 const me = { name: '', color: Number(localStorage.getItem('skin')) || skins[0], hp: 100, armor: 50, kills: 0, dead: false };
 let mode = 'lobby';
@@ -82,7 +82,7 @@ function nameSprite(text, color = '#fff') {
 }
 
 const lobbyRenderer = new THREE.WebGLRenderer({ canvas: $('lobbyCanvas'), antialias: true });
-lobbyRenderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+lobbyRenderer.setPixelRatio(Math.min(devicePixelRatio, isTouch ? 1.5 : 2));
 const lobbyScene = new THREE.Scene();
 lobbyScene.background = new THREE.Color(0x0b0f14);
 lobbyScene.fog = new THREE.Fog(0x0b0f14, 6, 14);
@@ -225,7 +225,8 @@ function buildWorld() {
   const sun = new THREE.DirectionalLight(0xfff1d6, 1.1);
   sun.position.set(40, 70, 25);
   sun.castShadow = true;
-  sun.shadow.mapSize.set(2048, 2048);
+  const shadowSize = isTouch ? 1024 : 2048;
+  sun.shadow.mapSize.set(shadowSize, shadowSize);
   Object.assign(sun.shadow.camera, { left: -60, right: 60, top: 60, bottom: -60, near: 1, far: 180 });
   scene.add(sun);
   const floor = new THREE.Mesh(new THREE.PlaneGeometry(100, 100), new THREE.MeshStandardMaterial({ map: groundTexture(), roughness: 0.95 }));
@@ -532,7 +533,7 @@ function addRemote(p) {
 function setupGame() {
   if (renderer) return;
   renderer = new THREE.WebGLRenderer({ canvas: $('gameCanvas'), antialias: true });
-  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  renderer.setPixelRatio(Math.min(devicePixelRatio, isTouch ? 1.5 : 2));
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   buildWorld();
@@ -852,6 +853,12 @@ async function loadProfile() {
 async function enter(s) {
   session = s;
   await loadProfile();
+  if (!profile) {
+    await sb.auth.signOut();
+    session = null;
+    $('authMsg').textContent = 'No se encontró tu perfil. Crea una cuenta nueva.';
+    return;
+  }
   $('authScreen').classList.add('hidden');
   $('lobby').classList.remove('hidden');
   socket.emit('auth', { token: s.access_token });
@@ -868,22 +875,34 @@ document.querySelectorAll('.tab').forEach(t => {
   };
 });
 
-$('authSubmit').onclick = async () => {
+function authText(m) {
+  const map = [['Invalid login credentials', 'Correo o contraseña incorrectos'], ['already registered', 'Ese correo ya está registrado'], ['at least 6', 'La contraseña necesita mínimo 6 caracteres'], ['not confirmed', 'Confirma tu correo antes de entrar'], ['rate limit', 'Demasiados intentos, espera unos minutos'], ['Database error', 'Error en la base de datos: ejecuta de nuevo supabase.sql'], ['valid email', 'Escribe un correo válido']];
+  const hit = map.find(([k]) => m.includes(k));
+  return hit ? hit[1] : m;
+}
+
+async function submitAuth() {
   const email = $('authEmail').value.trim();
   const password = $('authPass').value;
   $('authMsg').textContent = '';
   if (authMode === 'login') {
     const { data, error } = await sb.auth.signInWithPassword({ email, password });
-    if (error) { $('authMsg').textContent = 'Correo o contraseña incorrectos'; return; }
+    if (error) { $('authMsg').textContent = authText(error.message); return; }
     enter(data.session);
     return;
   }
   const username = $('regUser').value.trim();
   if (username.length < 3) { $('authMsg').textContent = 'El nombre necesita al menos 3 caracteres'; return; }
   const { data, error } = await sb.auth.signUp({ email, password, options: { data: { username } } });
-  if (error) { $('authMsg').textContent = error.message; return; }
+  if (error) { $('authMsg').textContent = authText(error.message); return; }
   if (data.session) enter(data.session);
   else $('authMsg').textContent = 'Revisa tu correo para confirmar la cuenta';
+}
+
+$('authSubmit').onclick = async () => {
+  $('authSubmit').disabled = true;
+  try { await submitAuth(); } catch (e) { $('authMsg').textContent = 'Error: ' + e.message; }
+  $('authSubmit').disabled = false;
 };
 
 $('logoutBtn').onclick = async () => {
@@ -930,6 +949,11 @@ socket.on('connect', async () => {
   if (data.session) socket.emit('auth', { token: data.session.access_token });
 });
 sb.auth.getSession().then(({ data }) => { if (data.session) enter(data.session); });
+
+['gesturestart', 'gesturechange'].forEach(t => document.addEventListener(t, e => e.preventDefault()));
+document.addEventListener('touchmove', e => {
+  if (mode === 'game' && !e.target.closest('#calibPanel')) e.preventDefault();
+}, { passive: false });
 
 let lastFrame = performance.now();
 function loop(now) {

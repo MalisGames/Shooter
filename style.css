@@ -105,3 +105,24 @@ input, textarea { user-select: text; touch-action: auto; font: inherit; }
 #resultTitle.win { color: #4ade80; -webkit-text-fill-color: #4ade80; }
 #resultTitle.lose { color: #f87171; -webkit-text-fill-color: #f87171; }
 @media (max-width: 720px) { #profileCard { width: 230px; } #modes { left: 14px; right: 14px; bottom: 96px; max-width: none; justify-content: center; } #playBtn { padding: 14px 36px; font-size: 20px; } .lobby-panel { left: auto; right: 14px; top: 56px; bottom: auto; width: 200px; padding: 10px; } }
+input, textarea { -webkit-user-select: text; font-size: 16px !important; }
+.auth input, .auth textarea { font-size: 16px; }
+.card, #profileCard { -webkit-backdrop-filter: blur(10px); }
+html, body { position: fixed; width: 100%; -webkit-user-select: none; -webkit-touch-callout: none; }
+#rotateHint { display: none; position: fixed; inset: 0; z-index: 50; background: #05070bf2; align-items: center; justify-content: center; text-align: center; padding: 30px; font-size: 20px; font-weight: 700; }
+@media (orientation: portrait) { .touch #rotateHint { display: flex; } }
+@media (max-width: 720px), (max-height: 520px) {
+  #profileCard { width: 220px; padding: 10px; grid-template-columns: 48px 1fr; gap: 8px; }
+  .avatar { width: 48px; height: 48px; font-size: 20px; }
+  .pstats { display: none; }
+  .lobby-panel { left: auto; right: 14px; top: 50px; bottom: auto; width: 230px; padding: 10px; gap: 8px; }
+  #skins { grid-template-columns: repeat(8, 1fr); gap: 4px; }
+  #modes { left: auto; right: 14px; bottom: 70px; max-width: 230px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .mode { padding: 8px 4px; font-size: 11px; }
+  #playBtn { right: 14px; bottom: 14px; padding: 12px 40px; font-size: 20px; letter-spacing: 2px; }
+}
+@media (max-width: 520px) and (orientation: portrait) {
+  .lobby-panel { left: 14px; right: auto; top: 240px; }
+  #modes { left: 14px; right: 14px; max-width: none; bottom: 80px; }
+  #playBtn { left: 14px; right: 14px; }
+}
