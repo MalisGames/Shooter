@@ -62,8 +62,12 @@ function charStatus(msg, bad, ms = 4000) {
 //           Por defecto: ancho/fondo 32% de la altura, cabeza = 16% superior.
 // PERSONAJES .fbx (de Mixamo): type 'fbx'. El modelo va en url y CADA animación en su propio archivo dentro de anims:
 //   idle = parado | forward/backward/left/right = correr en esa dirección (visto desde el jugador)
-//   forward_left, forward_right, backward_left, backward_right = diagonales | death = muerte | jump = salto (opcional)
-//   crouch = agachado (si además tienes crouch_forward, crouch_backward, crouch_left, crouch_right las usa al moverte agachado)
+//   forward_left, forward_right, backward_left, backward_right = diagonales
+//   crouch = agachado parado; crouch_forward, crouch_backward, crouch_left, crouch_right (y diagonales) = caminar agachado
+//   sprint_forward / sprint_forward_left / sprint_forward_right = correr rápido (botón Correr o Shift, solo hacia adelante)
+//   walk_forward, walk_backward, walk_left, walk_right = caminar (botón Caminar, tecla X o joystick suave)
+//   jump_up (subida), jump_loop (en el aire), jump_down (aterrizaje)
+//   death_front_head, death_back_head, death_front, death_back, death_right, death_crouch_head = muerte según de dónde te disparan
 //   lobby = pose del menú principal (si no existe usa idle)
 //   Si falta una diagonal usa la animación recta; si falta jump, en el aire se queda en la pose de 'idle'.
 //   textures: carpeta donde están los .png del modelo ('' = en la raíz del repo, junto al .fbx).
@@ -71,6 +75,7 @@ function charStatus(msg, bad, ms = 4000) {
 // Mixamo baja los archivos con ESPACIOS ("idle crouching.fbx") y a veces se suben con guion bajo ("idle_crouching.fbx").
 // both() acepta las dos formas: prueba una y si no existe prueba la otra.
 const both = n => [...new Set([n, n.replace(/_/g, ' '), n.replace(/ /g, '_')])];
+const LAND_TIME = 0.3;   // segundos que dura la animación de aterrizaje
 
 const characters = {
   swat: {
@@ -82,10 +87,19 @@ const characters = {
       left: both('run_left.fbx'), right: both('run_right.fbx'),
       forward_left: both('run_forward_left.fbx'), forward_right: both('run_forward_right.fbx'),
       backward_left: both('run_backward_left.fbx'), backward_right: both('run_backward_right.fbx'),
-      death: both('death_from_front_headshot.fbx'),   // el cuerpo se queda tirado y se desvanece al reaparecer
-      crouch: both('idle_crouching.fbx'),   // agachado (parado y también al moverse, no hay animación de caminar agachado)
-      lobby: both('idle.fbx'),              // pose relajada del menú principal
-      // jump: both('jump.fbx'),   // <- descomenta cuando tengas la animación de salto
+      sprint_forward: both('sprint_forward.fbx'), sprint_forward_left: both('sprint_forward_left.fbx'), sprint_forward_right: both('sprint_forward_right.fbx'),
+      walk_forward: both('walk_forward.fbx'), walk_backward: both('walk_backward.fbx'),
+      walk_left: both('walk_left.fbx'), walk_right: both('walk_right.fbx'),
+      crouch: both('idle_crouching_aiming.fbx'),
+      crouch_forward: both('walk_crouching_forward.fbx'), crouch_backward: both('walk_crouching_backward.fbx'),
+      crouch_left: both('walk_crouching_left.fbx'), crouch_right: both('walk_crouching_right.fbx'),
+      crouch_forward_left: both('walk_crouching_forward_left.fbx'), crouch_forward_right: both('walk_crouching_forward_right.fbx'),
+      crouch_backward_left: both('walk_crouching_backward_left.fbx'), crouch_backward_right: both('walk_crouching_backward_right.fbx'),
+      jump_up: both('jump_up.fbx'), jump_loop: both('jump_loop.fbx'), jump_down: both('jump_down.fbx'),
+      death_front_head: both('death_from_front_headshot.fbx'), death_back_head: both('death_from_back_headshot.fbx'),
+      death_front: both('death_from_the_front.fbx'), death_back: both('death_from_the_back.fbx'),
+      death_right: both('death_from_right.fbx'), death_crouch_head: both('death_crouching_headshot_front.fbx'),
+      lobby: both('idle.fbx'),
     },
   },
   soldado: { name: 'Soldado', type: 'procedural', facing: 0 },
@@ -163,6 +177,21 @@ function spawnOwnCorpse() {
   scene.add(ownCorpse);
 }
 
+// Qué animación de muerte toca según desde dónde te dispararon (frente, espalda o lado derecho) y si fue a la cabeza.
+function deathKindFor(vpos, facing, crouch, head, kpos) {
+  if (crouch && head) return 'death_crouch_head';
+  if (!kpos) return head ? 'death_front_head' : 'death_front';
+  const vx = kpos.x - vpos.x, vz = kpos.z - vpos.z, d = Math.hypot(vx, vz) || 1;
+  const front = (-Math.sin(facing) * vx - Math.cos(facing) * vz) / d;
+  const right = (Math.cos(facing) * vx - Math.sin(facing) * vz) / d;
+  if (front < -0.5) return head ? 'death_back_head' : 'death_back';
+  if (front < 0.5 && right > 0) return 'death_right';
+  return head ? 'death_front_head' : 'death_front';
+}
+
+let sprintOn = false, walkOn = false, stillT = 0;
+function toggleSprint() { if (mode === 'game' && !paused && !me.dead) { sprintOn = !sprintOn; if (sprintOn) { walkOn = false; crouching = false; } } }
+function toggleWalk() { if (mode === 'game' && !paused && !me.dead) { walkOn = !walkOn; if (walkOn) sprintOn = false; } }
 function toggleCrouch() { if (mode === 'game' && !paused && !me.dead) crouching = !crouching; }
 
 function buildProceduralModel(color) {
@@ -353,11 +382,11 @@ function loadCharacterAsset(def) {
   assetCache[def.url] = new Promise((resolve, reject) => {
     // clips = { idle: AnimationClip, forward: ..., death: ... }
     const finish = (scene, clips) => {
-      if (!def.rootMotion) Object.entries(clips).forEach(([k, c]) => inPlace(c, k === 'jump'));   // ver inPlace()
+      if (!def.rootMotion) Object.entries(clips).forEach(([k, c]) => inPlace(c, k.startsWith('jump')));   // ver inPlace()
       resolve({ scene, clips });
       // Resumen de qué animaciones sí cargaron (✓) y cuáles no (✗), para saber si el agacharse/muerte/salto están
-      const resumen = Object.keys(names).map(k => k + (clips[k] ? ' ✓' : ' ✗')).join(', ') + (names.jump ? '' : ', jump ✗ (no hay archivo de salto)');
-      if (!def._warn) charStatus(def.name + ' listo ✓ | ' + resumen, false, 9000);
+      const faltan = Object.keys(names).filter(k => !clips[k]);
+      if (!def._warn) charStatus(def.name + ' listo ✓ | ' + Object.keys(clips).length + '/' + Object.keys(names).length + ' animaciones' + (faltan.length ? ' (faltan: ' + faltan.join(', ') + ')' : ''), false, 9000);
     };
     if (def.type === 'fbx') {
       if (!THREE.FBXLoader) return reject(new Error('Falta FBXLoader en index.html'));
@@ -424,16 +453,11 @@ function loadCharacterModel(group, def, color) {
     if (clipList.length) {
       u.mixer = new THREE.AnimationMixer(root);
       Object.entries(asset.clips).forEach(([k, c]) => { u.actions[k] = u.mixer.clipAction(c); });
-      if (u.actions.jump) {
-        const a = u.actions.jump;
-        a.setLoop(THREE.LoopOnce, 1);   // el salto se reproduce una vez y se queda en la última pose hasta aterrizar
-        a.clampWhenFinished = true;
-        a.timeScale = a.getClip().duration / (def.jumpTime ?? 0.72);   // dura lo mismo que el salto real
-      }
-      if (u.actions.death) {
-        u.actions.death.setLoop(THREE.LoopOnce, 1);   // la muerte se reproduce una vez y el cuerpo se queda en el piso
-        u.actions.death.clampWhenFinished = true;
-      }
+      const once = a => { a.setLoop(THREE.LoopOnce, 1); a.clampWhenFinished = true; };   // se reproduce una vez y se queda en la última pose
+      if (u.actions.jump_up) { once(u.actions.jump_up); u.actions.jump_up.timeScale = Math.max(1, u.actions.jump_up.getClip().duration / 0.4); }
+      if (u.actions.jump_down) { once(u.actions.jump_down); u.actions.jump_down.timeScale = Math.max(1, u.actions.jump_down.getClip().duration / LAND_TIME); }
+      Object.keys(u.actions).filter(k => k.startsWith('death')).forEach(k => once(u.actions[k]));
+      u.actions.death = u.actions.death_front || u.actions.death_front_head || u.actions.death;   // 'death' = marca de que el personaje sabe morir
     }
   }).catch(err => {
     // Si el modelo no carga (ruta mal escrita, etc.) se usa el muñeco de cajas para no romper la partida
@@ -496,13 +520,18 @@ function locoKey(mx, mz) {
   return LOCO8[(Math.round(a / (Math.PI / 4)) + 8) % 8];
 }
 
-// Decide qué animación toca ahora: muerte > salto > agachado > correr (según la dirección) > parado.
+// Decide qué animación toca ahora: muerte > salto/aterrizaje > agachado > sprint/caminar/correr (según la dirección) > parado.
 // Si el modelo no tiene alguna (ej. una diagonal), usa la más parecida que sí tenga.
 function pickState(u, st) {
   const A = u.actions;
-  if (st.dead && A.death) return 'death';
+  if (st.dead && A.death) return A[u.deathKind] ? u.deathKind : 'death';
   if (st.lobby && A.lobby) return 'lobby';
-  if (st.air && A.jump) return 'jump';
+  if (st.air && (A.jump_up || A.jump_loop)) {
+    if (u.state === 'jump_up' && A.jump_up.time < A.jump_up.getClip().duration - 0.02) return 'jump_up';
+    if (u.state === 'jump_up' || u.state === 'jump_loop') return A.jump_loop ? 'jump_loop' : 'jump_up';
+    return A.jump_up ? 'jump_up' : 'jump_loop';
+  }
+  if (u.landT > 0 && !st.moving && A.jump_down) return 'jump_down';
   const key = locoKey(st.mx || 0, st.mz === undefined ? -1 : st.mz);
   const straight = key.startsWith('forward') ? 'forward' : key.startsWith('backward') ? 'backward' : key;
   if (st.crouch && A.crouch) {
@@ -510,11 +539,12 @@ function pickState(u, st) {
     return ['crouch_' + key, 'crouch_' + straight, 'crouch'].find(k => A[k]);
   }
   if (!st.moving) return A.idle ? 'idle' : null;
-  return [key, straight, 'run', 'forward', 'idle'].find(k => A[k]) || null;
+  const gait = st.sprint ? ['sprint_' + key, 'sprint_' + straight] : st.walk ? ['walk_' + key, 'walk_' + straight] : [];
+  return [...gait, key, straight, 'run', 'forward', 'idle'].find(k => A[k]) || null;
 }
 
 // Anima al personaje cada frame.
-// st = { moving, air, dead, crouch, lobby, mx, mz, headYaw, headPitch }  (headYaw/headPitch: ver applyHeadLook)
+// st = { moving, air, dead, crouch, sprint, walk, lobby, mx, mz, headYaw, headPitch }  (headYaw/headPitch: ver applyHeadLook)
 function animateAvatar(g, t, dt, st = {}) {
   const u = g.userData;
   if (u.limbs) {
@@ -526,6 +556,10 @@ function animateAvatar(g, t, dt, st = {}) {
   if (u.mixer) {
     // Quita el giro de cabeza del frame anterior ANTES de animar (ver applyHeadLook)
     if (u.preLook) u.lookBones.forEach((b, i) => b.quaternion.copy(u.preLook[i]));
+    if (st.air) u.landT = 0;
+    else if (u.wasAir && !st.dead) u.landT = LAND_TIME;
+    u.wasAir = !!st.air;
+    if (u.landT > 0) u.landT -= dt;
     const want = pickState(u, st);
     if (want !== u.state) {
       const prev = u.actions[u.state], next = u.actions[want];
@@ -806,19 +840,27 @@ const hudDefaults = {
   fire: { x: 88, y: 70, s: 84, o: 90 },
   jump: { x: 77, y: 86, s: 60, o: 90 },
   reload: { x: 94, y: 50, s: 56, o: 90 },
-  crouch: { x: 66, y: 86, s: 56, o: 90 }
+  crouch: { x: 66, y: 86, s: 56, o: 90 },
+  sprint: { x: 84, y: 48, s: 56, o: 90 },
+  walk: { x: 55, y: 86, s: 56, o: 90 }
 };
-const hudLabels = { stick: 'Joystick', fire: 'Disparo', jump: 'Salto', reload: 'Recarga', crouch: 'Agacharse' };
+const hudLabels = { stick: 'Joystick', fire: 'Disparo', jump: 'Salto', reload: 'Recarga', crouch: 'Agacharse', sprint: 'Correr', walk: 'Caminar' };
 // Si el index.html que subiste es una versión vieja y no trae el botón de agacharse, se crea aquí.
-let crouchBtn = document.querySelector('[data-act=crouch]');
-if (!crouchBtn) {
-  crouchBtn = document.createElement('button');
-  crouchBtn.className = 'tbtn';
-  crouchBtn.dataset.act = 'crouch';
-  crouchBtn.textContent = '🧎';
-  $('touchLayer').appendChild(crouchBtn);
+function touchBtn(act, icon) {
+  let b = document.querySelector('[data-act=' + act + ']');
+  if (!b) {
+    b = document.createElement('button');
+    b.className = 'tbtn';
+    b.dataset.act = act;
+    b.textContent = icon;
+    $('touchLayer').appendChild(b);
+  }
+  return b;
 }
-const hudEls = { stick: $('stickBase'), fire: document.querySelector('[data-act=fire]'), jump: document.querySelector('[data-act=jump]'), reload: document.querySelector('[data-act=reload]'), crouch: crouchBtn };
+const crouchBtn = touchBtn('crouch', '🧎');
+const sprintBtn = touchBtn('sprint', '🏃');
+const walkBtn = touchBtn('walk', '🚶');
+const hudEls = { stick: $('stickBase'), fire: document.querySelector('[data-act=fire]'), jump: document.querySelector('[data-act=jump]'), reload: document.querySelector('[data-act=reload]'), crouch: crouchBtn, sprint: sprintBtn, walk: walkBtn };
 // Mezcla lo guardado con los valores por defecto (así los botones nuevos, como Agacharse, aparecen aunque ya tengas un HUD guardado)
 let hudLayout = Object.assign(JSON.parse(JSON.stringify(hudDefaults)), JSON.parse(localStorage.getItem('hudLayout') || 'null') || {});
 
@@ -938,6 +980,8 @@ document.querySelectorAll('.tbtn[data-act]').forEach(b => {
     if (b.dataset.act === 'jump') jumpQueued = true;
     if (b.dataset.act === 'reload') reload();
     if (b.dataset.act === 'crouch') toggleCrouch();
+    if (b.dataset.act === 'sprint') toggleSprint();
+    if (b.dataset.act === 'walk') toggleWalk();
   });
   const up = () => { if (b.dataset.act === 'fire') fireHeld = false; };
   b.addEventListener('pointerup', up);
@@ -963,13 +1007,14 @@ const endLook = e => { if (e.pointerId === lookPointer) lookPointer = null; };
 $('gameCanvas').addEventListener('pointerup', endLook);
 $('gameCanvas').addEventListener('pointercancel', endLook);
 
-// Teclado: Espacio = saltar, R = recargar, C = agacharse, WASD = mover, Shift = correr.
+// Teclado: Espacio = saltar, R = recargar, C = agacharse, WASD = mover, Shift = correr rápido, X = caminar.
 addEventListener('keydown', e => {
   keys[e.code] = true;
   if (mode !== 'game' || paused) return;
   if (e.code === 'Space') jumpQueued = true;
   if (e.code === 'KeyR') reload();
   if (e.code === 'KeyC') toggleCrouch();
+  if (e.code === 'KeyX') toggleWalk();
 });
 addEventListener('keyup', e => { keys[e.code] = false; });
 document.addEventListener('mousemove', e => {
@@ -1106,6 +1151,7 @@ socket.on('denied', msg => { $('queueText').textContent = msg; });
 // El servidor encontró partida: llegan los jugadores, tu equipo y la meta. Coloca a todos y empieza.
 socket.on('start', data => {
   crouching = false;
+  sprintOn = walkOn = false;
   myId = data.id;
   myTeam = data.team;
   teamScore = data.score;
@@ -1143,7 +1189,7 @@ socket.on('left', id => {
 socket.on('state', s => {
   const r = remotes.get(s.id);
   if (!r) return;
-  r.tx = s.x; r.ty = s.y; r.tz = s.z; r.ry = s.ry; r.pitch = s.pitch || 0; r.air = !!s.air; r.crouch = !!s.crouch; r.mx = s.mx || 0; r.mz = s.mz === undefined ? -1 : s.mz; r.moving = s.moving;
+  r.tx = s.x; r.ty = s.y; r.tz = s.z; r.ry = s.ry; r.pitch = s.pitch || 0; r.air = !!s.air; r.crouch = !!s.crouch; r.mx = s.mx || 0; r.mz = s.mz === undefined ? -1 : s.mz; r.moving = s.moving; r.sprint = !!s.sprint; r.walk = !!s.walk;
 });
 // Alguien disparó: dibuja su trazador y reproduce el sonido según la distancia.
 socket.on('shot', s => {
@@ -1162,8 +1208,12 @@ socket.on('kill', k => {
   entry.textContent = `${k.killerName} ▸ ${k.victimName}`;
   $('killFeed').appendChild(entry);
   setTimeout(() => entry.remove(), 4000);
+  const kr = k.killer === myId ? null : remotes.get(k.killer);
+  const kpos = k.killer === myId ? pos : kr && kr.group.position;
+  if (k.victim === myId && ownCorpse) ownCorpse.userData.deathKind = deathKindFor(pos, yaw, crouching, k.head, kpos);
   const r = remotes.get(k.victim);
   if (r) {
+    r.group.userData.deathKind = deathKindFor(r.group.position, r.group.rotation.y, r.crouch, k.head, kpos);
     r.dead = true;
     if (!r.group.userData.actions.death) r.group.visible = false;   // con animación de muerte el cuerpo se queda y cae al piso
     if (r.group.userData.label) r.group.userData.label.visible = false;
@@ -1382,7 +1432,7 @@ function stepRemote(r, dt, t) {
     r.group.rotation.y = r.bodyYaw;
     const headYaw = Math.max(-1.2, Math.min(1.2, wrap(r.lookYaw - r.bodyYaw)));
     setCrouchHitbox(r.group, r.crouch);
-    animateAvatar(r.group, t, dt, { moving: r.moving, air: r.air, dead: r.dead, crouch: r.crouch, mx: r.mx, mz: r.mz, headYaw, headPitch: Math.max(-1.2, Math.min(1.2, r.lookPitch)) });
+    animateAvatar(r.group, t, dt, { moving: r.moving, air: r.air, dead: r.dead, crouch: r.crouch, sprint: r.sprint, walk: r.walk, mx: r.mx, mz: r.mz, headYaw, headPitch: Math.max(-1.2, Math.min(1.2, r.lookPitch)) });
 }
 
 // Se ejecuta cada frame durante la partida: movimiento, salto/gravedad, disparo, cámara, arma,
@@ -1394,8 +1444,15 @@ function updateGame(dt, now, t) {
   const len = Math.hypot(mx, mz);
   if (len > 1) { mx /= len; mz /= len; }
   if (me.dead) crouching = false;
-  crouchBtn.style.background = crouching ? '#22c55ecc' : '';   // verde = agachado
-  const speed = crouching ? 2.5 : keys.ShiftLeft ? 7.5 : 5;   // agachado camina más lento
+  stillT = len > 0.1 ? 0 : stillT + dt;
+  if (stillT > 0.5 || crouching || me.dead) sprintOn = false;
+  const forwardMove = len > 0.1 && locoKey(mx, mz).startsWith('forward');
+  const sprinting = active && !crouching && forwardMove && (keys.ShiftLeft || sprintOn);   // correr rápido solo hacia adelante
+  const walking = active && !sprinting && !crouching && len > 0.1 && (walkOn || len < 0.5);
+  crouchBtn.style.background = crouching ? '#22c55ecc' : '';   // verde = activo
+  sprintBtn.style.background = sprinting ? '#22c55ecc' : '';
+  walkBtn.style.background = walkOn ? '#22c55ecc' : '';
+  const speed = crouching ? 2.5 : sprinting ? 7.5 : walkOn ? 2.8 : 5;   // agachado y caminar van más lento
   // Convierte W/A/S/D o el joystick (relativos a donde miras) en movimiento en X/Z del mundo usando yaw
   const dx = (Math.cos(yaw) * mx + Math.sin(yaw) * mz) * speed * dt;
   const dz = (-Math.sin(yaw) * mx + Math.cos(yaw) * mz) * speed * dt;
@@ -1403,7 +1460,7 @@ function updateGame(dt, now, t) {
   const nz = Math.max(-48.5, Math.min(48.5, pos.z + dz));
   if (tryMove(nx, pos.z)) pos.x = nx;
   if (tryMove(pos.x, nz)) pos.z = nz;
-  if (jumpQueued && grounded && active) { vy = 7.8; grounded = false; crouching = false; }   // saltar te levanta
+  if (jumpQueued && grounded && active) { vy = 7.8; grounded = false; crouching = false; walkOn = false; }   // saltar te levanta
   jumpQueued = false;
   vy -= 22 * dt;
   pos.y += vy * dt;
@@ -1448,7 +1505,7 @@ function updateGame(dt, now, t) {
       selfView.group.position.copy(pos);
       scene.add(selfView.group);
     }
-    Object.assign(selfView, { tx: pos.x, ty: pos.y, tz: pos.z, ry: yaw, pitch, air: !grounded, crouch: crouching, mx, mz, moving: len > 0.1, dead: me.dead });
+    Object.assign(selfView, { tx: pos.x, ty: pos.y, tz: pos.z, ry: yaw, pitch, air: !grounded, crouch: crouching, sprint: sprinting, walk: walking, mx, mz, moving: len > 0.1, dead: me.dead });
     stepRemote(selfView, dt, t);
   }
 
@@ -1474,7 +1531,7 @@ function updateGame(dt, now, t) {
 
   if (now - lastSend > 50 && myId && !me.dead) {
     lastSend = now;
-    socket.emit('state', { x: pos.x, y: pos.y, z: pos.z, ry: yaw, pitch, air: !grounded, mx: Math.round(mx * 100) / 100, mz: Math.round(mz * 100) / 100, crouch: crouching, moving: len > 0.1 });
+    socket.emit('state', { x: pos.x, y: pos.y, z: pos.z, ry: yaw, pitch, air: !grounded, mx: Math.round(mx * 100) / 100, mz: Math.round(mz * 100) / 100, crouch: crouching, sprint: sprinting, walk: walking, moving: len > 0.1 });
   }
   let alive = me.dead ? 0 : 1;
   remotes.forEach(r => { if (!r.dead) alive++; });
