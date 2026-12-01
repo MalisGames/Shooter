@@ -19,10 +19,13 @@ const skins = [0x3b82f6, 0xef4444, 0x22c55e, 0xf59e0b, 0xa855f7, 0x14b8a6, 0xec4
 // Modo debug: abre el juego con ?debug al final de la URL (ej. .../index.html?debug)
 // Muestra las hitboxes (rojo = cuerpo, amarillo = cabeza) y una flecha verde que apunta al FRENTE del personaje.
 const DEBUG = new URLSearchParams(location.search).has('debug');
+// Modo prueba en tercera persona: abre el juego con ?3p al final de la URL (o ?debug&3p) para VER tu propio personaje
+// (correr, agacharte, saltar, morir...) sin necesitar un segundo dispositivo. Es solo para probar animaciones.
+const THIRD = new URLSearchParams(location.search).has('3p');
 
 // Mensaje chiquito abajo a la izquierda que dice si el personaje cargó o qué falló (así no necesitas abrir la consola).
 // Si NO ves ningún mensaje que diga "Cargando SWAT..." es que el navegador sigue usando un game.js viejo.
-function charStatus(msg, bad) {
+function charStatus(msg, bad, ms = 4000) {
   let el = document.getElementById('charStatus');
   if (!el) {
     el = document.createElement('div');
@@ -34,7 +37,7 @@ function charStatus(msg, bad) {
   el.style.color = bad ? '#fca5a5' : '#86efac';
   el.textContent = msg;
   clearTimeout(el._t);
-  if (!bad) el._t = setTimeout(() => { el.style.display = 'none'; }, 4000);
+  if (!bad) el._t = setTimeout(() => { el.style.display = 'none'; }, ms);
 }
 
 // ============ REGISTRO DE PERSONAJES ============
@@ -65,20 +68,24 @@ function charStatus(msg, bad) {
 //   Si falta una diagonal usa la animación recta; si falta jump, en el aire se queda en la pose de 'idle'.
 //   textures: carpeta donde están los .png del modelo ('' = en la raíz del repo, junto al .fbx).
 //   fallbackColor: color que se usa si las texturas no cargan.
+// Mixamo baja los archivos con ESPACIOS ("idle crouching.fbx") y a veces se suben con guion bajo ("idle_crouching.fbx").
+// both() acepta las dos formas: prueba una y si no existe prueba la otra.
+const both = n => [...new Set([n, n.replace(/_/g, ' '), n.replace(/ /g, '_')])];
+
 const characters = {
   swat: {
     name: 'SWAT', type: 'fbx', url: 'Swat.fbx', height: 1.8, facing: Math.PI,   // Mixamo mira hacia +Z -> media vuelta
     textures: '', fallbackColor: 0x4b5a3a,
     anims: {
-      idle: 'idle_aiming.fbx',
-      forward: 'run_forward.fbx', backward: 'run_backward.fbx',
-      left: 'run_left.fbx', right: 'run_right.fbx',
-      forward_left: 'run_forward_left.fbx', forward_right: 'run_forward_right.fbx',
-      backward_left: 'run_backward_left.fbx', backward_right: 'run_backward_right.fbx',
-      death: 'death_from_front_headshot.fbx',
-      crouch: 'idle_crouching.fbx',   // agachado (parado y también al moverse, no hay animación de caminar agachado)
-      lobby: 'idle.fbx',              // pose relajada del menú principal
-      // jump: 'jump.fbx',   // <- descomenta cuando tengas la animación de salto
+      idle: both('idle_aiming.fbx'),
+      forward: both('run_forward.fbx'), backward: both('run_backward.fbx'),
+      left: both('run_left.fbx'), right: both('run_right.fbx'),
+      forward_left: both('run_forward_left.fbx'), forward_right: both('run_forward_right.fbx'),
+      backward_left: both('run_backward_left.fbx'), backward_right: both('run_backward_right.fbx'),
+      death: both('death_from_front_headshot.fbx'),   // el cuerpo se queda tirado y se desvanece al reaparecer
+      crouch: both('idle_crouching.fbx'),   // agachado (parado y también al moverse, no hay animación de caminar agachado)
+      lobby: both('idle.fbx'),              // pose relajada del menú principal
+      // jump: both('jump.fbx'),   // <- descomenta cuando tengas la animación de salto
     },
   },
   soldado: { name: 'Soldado', type: 'procedural', facing: 0 },
@@ -115,7 +122,47 @@ let fireHeld = false;
 let jumpQueued = false;
 // Agachado: se activa/desactiva con el botón del HUD o la tecla C. Baja la cámara, la velocidad y la hitbox.
 let crouching = false;
-let eyeCur = 0;   // altura de cámara actual (baja y sube suave al agacharte)
+let eyeCur = 0;
+const _deathCam = new THREE.Vector3();   // altura de cámara actual (baja y sube suave al agacharte)
+// ---------- CADÁVERES ----------
+// Al morir, el cuerpo se queda tirado en el piso con la animación de muerte. Cuando el jugador reaparece, ese cuerpo
+// se desvanece (corpses) y aparece un personaje nuevo en su base.
+const corpses = [];     // cuerpos que se están desvaneciendo
+let selfView = null;   // tu personaje visible en el modo ?3p
+let ownCorpse = null;   // tu propio cuerpo mientras estás muerto (la cámara lo mira desde fuera)
+
+function dropCorpse(group) {
+  const u = group.userData;
+  if (!u.actions || !u.actions.death) { scene.remove(group); return; }   // sin animación de muerte: desaparece de una vez
+  if (u.label) group.remove(u.label);
+  // Los materiales se comparten entre todos los jugadores con el mismo modelo: se copian para poder volver
+  // transparente SOLO este cuerpo sin afectar a los demás.
+  const mats = [];
+  const copy = m => { const c = m.clone(); c.transparent = true; mats.push(c); return c; };
+  group.traverse(o => {
+    if (!o.isMesh || o.userData.owner) return;   // las hitboxes (userData.owner) se ignoran
+    o.material = Array.isArray(o.material) ? o.material.map(copy) : copy(o.material);
+  });
+  corpses.push({ group, mats, age: 0 });
+}
+
+function clearCorpses() {
+  if (selfView) { scene.remove(selfView.group); selfView = null; }
+  corpses.forEach(c => scene.remove(c.group));
+  corpses.length = 0;
+  if (ownCorpse) { scene.remove(ownCorpse); ownCorpse = null; }
+}
+
+// Crea tu propio cuerpo en el lugar donde moriste (solo si tu personaje tiene animación de muerte).
+function spawnOwnCorpse() {
+  const def = characters[me.char];
+  if (THIRD || ownCorpse || !def || def.type === 'procedural') return;
+  ownCorpse = buildCharacter(me.char, me.color);
+  ownCorpse.position.set(pos.x, pos.y, pos.z);
+  ownCorpse.rotation.y = yaw;
+  scene.add(ownCorpse);
+}
+
 function toggleCrouch() { if (mode === 'game' && !paused && !me.dead) crouching = !crouching; }
 
 function buildProceduralModel(color) {
@@ -241,7 +288,7 @@ function setHitboxes(group, box, def) {
 
 // Encoge las hitboxes (y baja el nombre) cuando el jugador está agachado, para que sea más difícil darle.
 function setCrouchHitbox(group, crouch) {
-  const u = group.userData, k = crouch ? 0.7 : 1;
+  const u = group.userData, k = crouch ? 0.62 : 1;
   if (u.crouchK === k) return;
   u.crouchK = k;
   u.hitboxes.forEach(h => { h.scale.y = k; h.position.y = h.userData.baseY * k; });
@@ -274,6 +321,16 @@ function buildCharacter(charId, color) {
   return group;
 }
 
+// Carga un .fbx probando varios nombres posibles (lista de urls) hasta que uno exista.
+function loadFbxAny(urls, ok, fail) {
+  const list = [].concat(urls);
+  const next = i => {
+    if (i >= list.length) return fail(new Error('no encontrado: ' + list.join(' / ')));
+    new THREE.FBXLoader().load(list[i], ok, undefined, () => next(i + 1));
+  };
+  next(0);
+}
+
 // Si las texturas no cargan, el modelo se vería negro: se pinta de un solo color para que se vea bien.
 function paintFallback(scene, def) {
   scene.traverse(o => {
@@ -298,7 +355,9 @@ function loadCharacterAsset(def) {
     const finish = (scene, clips) => {
       if (!def.rootMotion) Object.entries(clips).forEach(([k, c]) => inPlace(c, k === 'jump'));   // ver inPlace()
       resolve({ scene, clips });
-      if (!def._warn) charStatus(def.name + ' listo ✓');
+      // Resumen de qué animaciones sí cargaron (✓) y cuáles no (✗), para saber si el agacharse/muerte/salto están
+      const resumen = Object.keys(names).map(k => k + (clips[k] ? ' ✓' : ' ✗')).join(', ') + (names.jump ? '' : ', jump ✗ (no hay archivo de salto)');
+      if (!def._warn) charStatus(def.name + ' listo ✓ | ' + resumen, false, 9000);
     };
     if (def.type === 'fbx') {
       if (!THREE.FBXLoader) return reject(new Error('Falta FBXLoader en index.html'));
@@ -326,10 +385,10 @@ function loadCharacterAsset(def) {
           finish(model, clips);
         };
         if (!keys.length) return finish(model, clips);
-        keys.forEach(k => new THREE.FBXLoader().load(names[k], a => {
+        keys.forEach(k => loadFbxAny(names[k], a => {
           if (a.animations[0]) { a.animations[0].name = k; clips[k] = a.animations[0]; } else failed.push(k);
           one();
-        }, undefined, e => { console.warn('No cargó la animación', names[k], e); failed.push(k); one(); }));
+        }, e => { console.warn('No cargó la animación', names[k], e); failed.push(k + ' (' + [].concat(names[k])[0] + ')'); one(); }));
       }, undefined, reject);
     } else {
       new THREE.GLTFLoader().load(def.url, gltf => {
@@ -750,7 +809,16 @@ const hudDefaults = {
   crouch: { x: 66, y: 86, s: 56, o: 90 }
 };
 const hudLabels = { stick: 'Joystick', fire: 'Disparo', jump: 'Salto', reload: 'Recarga', crouch: 'Agacharse' };
-const hudEls = { stick: $('stickBase'), fire: document.querySelector('[data-act=fire]'), jump: document.querySelector('[data-act=jump]'), reload: document.querySelector('[data-act=reload]'), crouch: document.querySelector('[data-act=crouch]') };
+// Si el index.html que subiste es una versión vieja y no trae el botón de agacharse, se crea aquí.
+let crouchBtn = document.querySelector('[data-act=crouch]');
+if (!crouchBtn) {
+  crouchBtn = document.createElement('button');
+  crouchBtn.className = 'tbtn';
+  crouchBtn.dataset.act = 'crouch';
+  crouchBtn.textContent = '🧎';
+  $('touchLayer').appendChild(crouchBtn);
+}
+const hudEls = { stick: $('stickBase'), fire: document.querySelector('[data-act=fire]'), jump: document.querySelector('[data-act=jump]'), reload: document.querySelector('[data-act=reload]'), crouch: crouchBtn };
 // Mezcla lo guardado con los valores por defecto (así los botones nuevos, como Agacharse, aparecen aunque ya tengas un HUD guardado)
 let hudLayout = Object.assign(JSON.parse(JSON.stringify(hudDefaults)), JSON.parse(localStorage.getItem('hudLayout') || 'null') || {});
 
@@ -763,7 +831,7 @@ function placeEl(el, c) {
 }
 
 function applyHud() {
-  Object.keys(hudEls).forEach(k => placeEl(hudEls[k], hudLayout[k]));
+  Object.keys(hudEls).forEach(k => { if (hudEls[k] && hudLayout[k]) placeEl(hudEls[k], hudLayout[k]); });
   const knob = $('stickKnob');
   const ks = hudLayout.stick.s * 0.43;
   knob.style.width = knob.style.height = ks + 'px';
@@ -950,6 +1018,7 @@ function showLobby() {
   if (document.pointerLockElement) document.exitPointerLock();
   remotes.forEach(r => scene.remove(r.group));
   remotes.clear();
+  clearCorpses();
 }
 $('lobbyBtn').onclick = () => { socket.emit('leave'); showLobby(); };
 
@@ -968,18 +1037,23 @@ function renderBoard() {
 }
 
 // Crea el modelo de otro jugador. Su hitbox va dentro del modelo (userData.hitboxes).
-function addRemote(p) {
-  if (remotes.has(p.id)) return;
+function makeRemoteGroup(p) {
   const group = buildCharacter(p.char, p.color);
   const label = nameSprite(p.name, p.team === myTeam ? '#4ade80' : '#f87171');
   group.add(label);
   group.userData.label = label;
   group.userData.pid = p.id; // id de socket: es lo que se manda al servidor cuando le disparas
+  return group;
+}
+
+function addRemote(p) {
+  if (remotes.has(p.id)) return;
+  const group = makeRemoteGroup(p);
   group.position.set(p.x, p.y, p.z);
   scene.add(group);
   // ry = hacia dónde mira (yaw), pitch = arriba/abajo, air = está en el aire.
   // bodyYaw = hacia dónde está girado el CUERPO; lookYaw/lookPitch = mirada suavizada. La cabeza gira la diferencia.
-  remotes.set(p.id, { group, team: p.team, tx: p.x, ty: p.y, tz: p.z, ry: p.ry || 0, pitch: 0, air: false, crouch: false, mx: 0, mz: -1, bodyYaw: p.ry || 0, lookYaw: p.ry || 0, lookPitch: 0, moving: false, dead: false });
+  remotes.set(p.id, { info: p, group, team: p.team, tx: p.x, ty: p.y, tz: p.z, ry: p.ry || 0, pitch: 0, air: false, crouch: false, mx: 0, mz: -1, bodyYaw: p.ry || 0, lookYaw: p.ry || 0, lookPitch: 0, moving: false, dead: false });
 }
 
 // Crea el renderer de la partida una sola vez, la primera vez que buscas partida.
@@ -1038,6 +1112,7 @@ socket.on('start', data => {
   teamTarget = data.target;
   remotes.forEach(r => scene.remove(r.group));
   remotes.clear();
+  clearCorpses();
   data.players.forEach(p => {
     if (p.id === myId) pos.set(p.x, groundAt(p.x, p.z), p.z);
     else addRemote(p);
@@ -1078,7 +1153,7 @@ socket.on('shot', s => {
 // Te hirieron: el servidor manda tu vida y armadura nuevas.
 socket.on('hurt', s => {
   me.hp = s.hp; me.armor = s.armor;
-  if (me.hp <= 0) { me.dead = true; $('deadScreen').classList.remove('hidden'); }
+  if (me.hp <= 0 && !me.dead) { me.dead = true; $('deadScreen').classList.remove('hidden'); spawnOwnCorpse(); }
   updateBars();
 });
 // Alguien murió: aviso en pantalla, se oculta al muerto y se actualiza el marcador.
@@ -1102,6 +1177,7 @@ socket.on('respawn', s => {
   if (s.id === myId) {
     pos.set(s.x, groundAt(s.x, s.z), s.z);
     Object.assign(me, { hp: s.hp, armor: s.armor, dead: false });
+    if (ownCorpse) { dropCorpse(ownCorpse); ownCorpse = null; }   // tu cuerpo viejo se desvanece
     ammo = 30; reserve = 120; reloading = false;
     $('deadScreen').classList.add('hidden');
     updateBars();
@@ -1109,10 +1185,14 @@ socket.on('respawn', s => {
   }
   const r = remotes.get(s.id);
   if (r) {
-    r.dead = false;
+    if (r.dead) {
+      dropCorpse(r.group);                  // el cuerpo viejo se queda donde cayó y se desvanece
+      r.group = makeRemoteGroup(r.info);    // y aparece un personaje nuevo en su base
+      scene.add(r.group);
+    }
+    r.dead = false; r.crouch = false; r.air = false; r.moving = false;
     r.group.visible = true;
-    if (r.group.userData.label) r.group.userData.label.visible = true;
-    r.group.position.set(s.x, 0, s.z); r.tx = s.x; r.tz = s.z;
+    r.group.position.set(s.x, 0, s.z); r.tx = s.x; r.ty = 0; r.tz = s.z;
   }
 });
 // Fin de partida: muestra victoria/derrota y los puntos si fue clasificatoria.
@@ -1281,6 +1361,30 @@ function tryMove(nx, nz) {
   return top <= pos.y + 0.55;
 }
 
+// Actualiza a UN jugador remoto (o a ti mismo en modo ?3p): desliza su posición, suaviza su mirada,
+// gira cuerpo y cabeza y elige su animación.
+function stepRemote(r, dt, t) {
+    const p = r.group.position;
+    const f = Math.min(1, dt * 12);
+    p.x += (r.tx - p.x) * f;
+    p.y += (r.ty - p.y) * f;
+    p.z += (r.tz - p.z) * f;
+    // Mirada suavizada
+    const wrap = a => Math.atan2(Math.sin(a), Math.cos(a));
+    r.lookYaw += wrap(r.ry - r.lookYaw) * f;
+    r.lookPitch += (r.pitch - r.lookPitch) * f;
+    // Si se mueve o salta, el cuerpo gira con la mirada. Parado, el CUERPO se queda quieto y solo gira la CABEZA
+    // hacia donde mira; el cuerpo la sigue únicamente cuando la cabeza ya giró más de ~50°.
+    const off = wrap(r.lookYaw - r.bodyYaw);
+    const LIMIT = 0.9;
+    if (r.moving || r.air) r.bodyYaw += off * Math.min(1, dt * 10);
+    else if (Math.abs(off) > LIMIT) r.bodyYaw += (off - Math.sign(off) * LIMIT) * Math.min(1, dt * 10);
+    r.group.rotation.y = r.bodyYaw;
+    const headYaw = Math.max(-1.2, Math.min(1.2, wrap(r.lookYaw - r.bodyYaw)));
+    setCrouchHitbox(r.group, r.crouch);
+    animateAvatar(r.group, t, dt, { moving: r.moving, air: r.air, dead: r.dead, crouch: r.crouch, mx: r.mx, mz: r.mz, headYaw, headPitch: Math.max(-1.2, Math.min(1.2, r.lookPitch)) });
+}
+
 // Se ejecuta cada frame durante la partida: movimiento, salto/gravedad, disparo, cámara, arma,
 // suavizado de jugadores remotos, envío de tu posición al servidor y dibujo de la escena.
 function updateGame(dt, now, t) {
@@ -1290,6 +1394,7 @@ function updateGame(dt, now, t) {
   const len = Math.hypot(mx, mz);
   if (len > 1) { mx /= len; mz /= len; }
   if (me.dead) crouching = false;
+  crouchBtn.style.background = crouching ? '#22c55ecc' : '';   // verde = agachado
   const speed = crouching ? 2.5 : keys.ShiftLeft ? 7.5 : 5;   // agachado camina más lento
   // Convierte W/A/S/D o el joystick (relativos a donde miras) en movimiento en X/Z del mundo usando yaw
   const dx = (Math.cos(yaw) * mx + Math.sin(yaw) * mz) * speed * dt;
@@ -1310,10 +1415,25 @@ function updateGame(dt, now, t) {
   $('crosshair').style.setProperty('--gap', 8 + spread * 3 + (len > 0 ? 4 : 0) + 'px');
 
   // La cámara está a la altura de los ojos de tu personaje (eyeHeight), o sea donde está su cabeza
-  const eyeTarget = eyeHeight() * (crouching ? 0.68 : 1);
+  const eyeTarget = eyeHeight() * (crouching ? 0.62 : 1);
   eyeCur = eyeCur ? eyeCur + (eyeTarget - eyeCur) * Math.min(1, dt * 12) : eyeTarget;
-  camera.position.set(pos.x, pos.y + eyeCur, pos.z);
-  camera.rotation.set(pitch, yaw, 0);
+  if (THIRD) {
+    // Modo prueba: cámara detrás de tu personaje para verlo
+    _deathCam.set(pos.x + Math.sin(yaw) * 3.2, pos.y + 2.0, pos.z + Math.cos(yaw) * 3.2);
+    camera.position.lerp(_deathCam, Math.min(1, dt * 8));
+    camera.lookAt(pos.x, pos.y + 1.2, pos.z);
+    weaponContainer.visible = false;
+  } else if (me.dead && ownCorpse && ownCorpse.userData.actions.death) {
+    // Cámara de muerte: se aleja y mira tu cuerpo tirado desde enfrente (el cuerpo cae hacia atrás)
+    _deathCam.set(pos.x - Math.sin(yaw) * 2.8, pos.y + 1.7, pos.z - Math.cos(yaw) * 2.8);
+    camera.position.lerp(_deathCam, Math.min(1, dt * 4));
+    camera.lookAt(pos.x, pos.y + 0.5, pos.z);
+    weaponContainer.visible = false;
+  } else {
+    camera.position.set(pos.x, pos.y + eyeCur, pos.z);
+    camera.rotation.set(pitch, yaw, 0);
+    weaponContainer.visible = true;
+  }
   weaponContainer.position.set(calib.px, calib.py, calib.pz + kick);
   weaponContainer.rotation.set(calib.rx, calib.ry, calib.rz);
   weaponContainer.scale.setScalar(calib.s);
@@ -1321,27 +1441,27 @@ function updateGame(dt, now, t) {
 
   // Jugadores remotos: se deslizan hacia la última posición recibida y giran con rotation.y = su yaw
   // (como su frente es -Z, el modelo queda mirando hacia donde apunta ese jugador)
-  remotes.forEach(r => {
-    const p = r.group.position;
-    const f = Math.min(1, dt * 12);
-    p.x += (r.tx - p.x) * f;
-    p.y += (r.ty - p.y) * f;
-    p.z += (r.tz - p.z) * f;
-    // Mirada suavizada
-    const wrap = a => Math.atan2(Math.sin(a), Math.cos(a));
-    r.lookYaw += wrap(r.ry - r.lookYaw) * f;
-    r.lookPitch += (r.pitch - r.lookPitch) * f;
-    // Si se mueve o salta, el cuerpo gira con la mirada. Parado, el CUERPO se queda quieto y solo gira la CABEZA
-    // hacia donde mira; el cuerpo la sigue únicamente cuando la cabeza ya giró más de ~50°.
-    const off = wrap(r.lookYaw - r.bodyYaw);
-    const LIMIT = 0.9;
-    if (r.moving || r.air) r.bodyYaw += off * Math.min(1, dt * 10);
-    else if (Math.abs(off) > LIMIT) r.bodyYaw += (off - Math.sign(off) * LIMIT) * Math.min(1, dt * 10);
-    r.group.rotation.y = r.bodyYaw;
-    const headYaw = Math.max(-1.2, Math.min(1.2, wrap(r.lookYaw - r.bodyYaw)));
-    setCrouchHitbox(r.group, r.crouch);
-    animateAvatar(r.group, t, dt, { moving: r.moving, air: r.air, dead: r.dead, crouch: r.crouch, mx: r.mx, mz: r.mz, headYaw, headPitch: Math.max(-1.2, Math.min(1.2, r.lookPitch)) });
-  });
+  remotes.forEach(r => stepRemote(r, dt, t));
+  if (THIRD) {
+    if (!selfView) {
+      selfView = { group: buildCharacter(me.char, me.color), tx: pos.x, ty: pos.y, tz: pos.z, ry: yaw, pitch, air: false, crouch: false, mx: 0, mz: -1, bodyYaw: yaw, lookYaw: yaw, lookPitch: 0, moving: false, dead: false };
+      selfView.group.position.copy(pos);
+      scene.add(selfView.group);
+    }
+    Object.assign(selfView, { tx: pos.x, ty: pos.y, tz: pos.z, ry: yaw, pitch, air: !grounded, crouch: crouching, mx, mz, moving: len > 0.1, dead: me.dead });
+    stepRemote(selfView, dt, t);
+  }
+
+  // Tu cuerpo muerto y los cuerpos que se desvanecen: siguen con la animación de muerte (clavada en el piso)
+  if (ownCorpse) animateAvatar(ownCorpse, t, dt, { dead: true });
+  for (let i = corpses.length - 1; i >= 0; i--) {
+    const c = corpses[i];
+    c.age += dt;
+    animateAvatar(c.group, t, dt, { dead: true });
+    const k = 1 - Math.max(0, c.age - 0.3) / 1.2;   // espera 0.3 s y se desvanece en 1.2 s
+    c.mats.forEach(m => { m.opacity = Math.max(0, k); });
+    if (k <= 0) { scene.remove(c.group); c.mats.forEach(m => m.dispose()); corpses.splice(i, 1); }
+  }
 
   for (let i = tracers.length - 1; i >= 0; i--) {
     tracers[i].life -= dt;
