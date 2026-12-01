@@ -126,3 +126,9 @@ html, body { position: fixed; width: 100%; -webkit-user-select: none; -webkit-to
   #modes { left: 14px; right: 14px; max-width: none; bottom: 80px; }
   #playBtn { left: 14px; right: 14px; }
 }
+.bar.stamina { height: 6px; }
+#staminaFill { background: #fbbf24; }
+#loadScreen { z-index: 60; background: radial-gradient(circle at 50% 30%, #1e293b, #05070b); }
+.loadbar { height: 10px; background: #ffffff1f; border-radius: 6px; overflow: hidden; }
+.loadbar i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, #fbbf24, #f97316); transition: width .25s; }
+#loadText { color: #cbd5e1; }

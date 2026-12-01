@@ -7,7 +7,7 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>Arena Táctica</title>
-<link rel="stylesheet" href="style.css?v=4">
+<link rel="stylesheet" href="style.css?v=5">
 </head>
 <body>
 <canvas id="lobbyCanvas"></canvas>
@@ -53,6 +53,7 @@
   <div id="bars">
     <div class="bar armor"><div id="armorFill"></div></div>
     <div class="bar hp"><div id="hpFill"></div><span id="hpText">100</span></div>
+    <div class="bar stamina"><div id="staminaFill"></div></div>
   </div>
   <div id="ammo"><b id="ammoNow">30</b><span>/ <i id="ammoReserve">120</i></span></div>
   <div id="hitMarker"></div>
@@ -65,7 +66,6 @@
     <button class="tbtn" data-act="reload">↻</button>
     <button class="tbtn" data-act="crouch">🧎</button>
     <button class="tbtn" data-act="sprint">🏃</button>
-    <button class="tbtn" data-act="walk">🚶</button>
   </div>
 </div>
 
@@ -94,6 +94,14 @@
     <button id="editSave">Guardar</button>
   </div>
   <div id="editArea"></div>
+</div>
+
+<div id="loadScreen" class="overlay">
+  <div class="card auth">
+    <h1>ARENA TÁCTICA</h1>
+    <div class="loadbar"><i id="loadFill"></i></div>
+    <p id="loadText">Cargando personaje 0%</p>
+  </div>
 </div>
 
 <div id="authScreen" class="overlay">
