@@ -60,6 +60,8 @@ function charStatus(msg, bad) {
 // PERSONAJES .fbx (de Mixamo): type 'fbx'. El modelo va en url y CADA animación en su propio archivo dentro de anims:
 //   idle = parado | forward/backward/left/right = correr en esa dirección (visto desde el jugador)
 //   forward_left, forward_right, backward_left, backward_right = diagonales | death = muerte | jump = salto (opcional)
+//   crouch = agachado (si además tienes crouch_forward, crouch_backward, crouch_left, crouch_right las usa al moverte agachado)
+//   lobby = pose del menú principal (si no existe usa idle)
 //   Si falta una diagonal usa la animación recta; si falta jump, en el aire se queda en la pose de 'idle'.
 //   textures: carpeta donde están los .png del modelo ('' = en la raíz del repo, junto al .fbx).
 //   fallbackColor: color que se usa si las texturas no cargan.
@@ -74,6 +76,8 @@ const characters = {
       forward_left: 'run_forward_left.fbx', forward_right: 'run_forward_right.fbx',
       backward_left: 'run_backward_left.fbx', backward_right: 'run_backward_right.fbx',
       death: 'death_from_front_headshot.fbx',
+      crouch: 'idle_crouching.fbx',   // agachado (parado y también al moverse, no hay animación de caminar agachado)
+      lobby: 'idle.fbx',              // pose relajada del menú principal
       // jump: 'jump.fbx',   // <- descomenta cuando tengas la animación de salto
     },
   },
@@ -109,6 +113,10 @@ const keys = {};
 const stick = { x: 0, y: 0 };
 let fireHeld = false;
 let jumpQueued = false;
+// Agachado: se activa/desactiva con el botón del HUD o la tecla C. Baja la cámara, la velocidad y la hitbox.
+let crouching = false;
+let eyeCur = 0;   // altura de cámara actual (baja y sube suave al agacharte)
+function toggleCrouch() { if (mode === 'game' && !paused && !me.dead) crouching = !crouching; }
 
 function buildProceduralModel(color) {
   const g = new THREE.Group();
@@ -208,6 +216,8 @@ function setHitboxes(group, box, def) {
   const u = group.userData;
   u.hitboxes.forEach(h => group.remove(h));
   u.hitboxes = [];
+  u.crouchK = 1;
+  u.topY = box.max.y;
   const cfg = def.hitbox || {};
   const h = box.max.y - box.min.y;
   const headH = h * (cfg.headRatio ?? 0.16);
@@ -220,13 +230,22 @@ function setHitboxes(group, box, def) {
       : new THREE.MeshBasicMaterial({ visible: false, side: THREE.DoubleSide });
     const m = new THREE.Mesh(new THREE.BoxGeometry(w, hh, d), mat);
     m.position.set(0, y, 0);
-    m.userData = { owner: group, head: isHead };
+    m.userData = { owner: group, head: isHead, baseY: y };
     group.add(m);
     u.hitboxes.push(m);
   };
   make(bodyW, bodyH, bodyD, box.min.y + bodyH / 2, false);
   make(bodyW * 0.7, headH, bodyD * 0.7, box.min.y + bodyH + headH / 2, true);
   if (u.label) u.label.position.y = box.max.y + 0.5; // el nombre flota justo encima de la cabeza
+}
+
+// Encoge las hitboxes (y baja el nombre) cuando el jugador está agachado, para que sea más difícil darle.
+function setCrouchHitbox(group, crouch) {
+  const u = group.userData, k = crouch ? 0.7 : 1;
+  if (u.crouchK === k) return;
+  u.crouchK = k;
+  u.hitboxes.forEach(h => { h.scale.y = k; h.position.y = h.userData.baseY * k; });
+  if (u.label && u.topY) u.label.position.y = u.topY * k + 0.5;
 }
 
 // Construye un personaje completo. SIEMPRE devuelve un Group cuyo FRENTE es -Z
@@ -248,6 +267,7 @@ function buildCharacter(charId, color) {
     group.add(holder);
     group.userData.limbs = model.userData.limbs;
     group.userData.headPivot = model.userData.headPivot;
+    group.userData.holder = holder;
     setHitboxes(group, localBox(group, holder), def);
   }
   if (DEBUG) group.add(new THREE.ArrowHelper(new THREE.Vector3(0, 0, -1), new THREE.Vector3(0, 1, 0), 1.3, 0x22c55e)); // flecha verde = frente
@@ -341,11 +361,7 @@ function loadCharacterModel(group, def, color) {
     u.headBone = byName(def.headBone) || bones.find(b => /head/i.test(b.name) && !/(top|end|nub|ik)/i.test(b.name)) || null;
     u.neckBone = byName(def.neckBone) || bones.find(b => /neck/i.test(b.name)) || null;
     if (!u.headBone) console.warn('No se encontró el hueso de la cabeza. Huesos del modelo:', bones.map(b => b.name).join(', '), '-> pon headBone: "nombre" en characters');
-    // Si ninguna animación mueve la cabeza/cuello, se guarda su pose original para no acumular el giro cada frame
     const clipList = Object.values(asset.clips);
-    const hasTrack = b => clipList.some(c => c.tracks.some(t => t.name === b.name + '.quaternion'));
-    u.restQ = new Map();
-    [u.headBone, u.neckBone].forEach(b => { if (b && !hasTrack(b)) u.restQ.set(b, b.quaternion.clone()); });
     if (clipList.length) {
       u.mixer = new THREE.AnimationMixer(root);
       Object.entries(asset.clips).forEach(([k, c]) => { u.actions[k] = u.mixer.clipAction(c); });
@@ -370,6 +386,7 @@ function loadCharacterModel(group, def, color) {
     group.add(holder);
     group.userData.limbs = model.userData.limbs;
     group.userData.headPivot = model.userData.headPivot;
+    group.userData.holder = holder;
     setHitboxes(group, localBox(group, holder), def);
   });
 }
@@ -392,13 +409,20 @@ function turnBone(bone, group, yawA, pitchA) {
 }
 
 // La cabeza del personaje sigue hacia dónde miras: headYaw = giro a los lados respecto al cuerpo, headPitch = arriba/abajo.
-// Con modelo .glb se reparte entre cuello (40%) y cabeza (60%). Se llama DESPUÉS de la animación para que no la pise.
+// Con modelo .glb/.fbx se reparte entre cuello (40%) y cabeza (60%). Se llama DESPUÉS de la animación.
+//
+// ARREGLO del "cabeza loca cuando estás quieto": el mixer de animaciones solo reescribe un hueso cuando su valor
+// CAMBIA entre frames. Parado, la animación casi no mueve la cabeza, así que el mixer no la reescribía y el giro se
+// SUMABA en cada frame (la cabeza giraba sin parar). Ahora se guarda la pose de la animación antes de girar
+// (preLook) y se restaura al inicio del siguiente frame (ver animateAvatar), así el giro nunca se acumula.
 function applyHeadLook(g, headYaw, headPitch) {
   const u = g.userData;
   if (u.headPivot) { u.headPivot.rotation.set(headPitch, headYaw, 0, 'YXZ'); return; }   // muñeco de cajas
   if (!u.headBone) return;
-  if (u.restQ) u.restQ.forEach((q, b) => b.quaternion.copy(q));
-  if (u.neckBone && u.neckBone !== u.headBone) {
+  const two = u.neckBone && u.neckBone !== u.headBone;
+  u.lookBones = two ? [u.neckBone, u.headBone] : [u.headBone];
+  u.preLook = u.lookBones.map(b => b.quaternion.clone());
+  if (two) {
     turnBone(u.neckBone, g, headYaw * 0.4, headPitch * 0.4);
     turnBone(u.headBone, g, headYaw * 0.6, headPitch * 0.6);
   } else turnBone(u.headBone, g, headYaw, headPitch);
@@ -413,28 +437,36 @@ function locoKey(mx, mz) {
   return LOCO8[(Math.round(a / (Math.PI / 4)) + 8) % 8];
 }
 
-// Decide qué animación toca ahora: muerte > salto > correr (según la dirección) > parado.
+// Decide qué animación toca ahora: muerte > salto > agachado > correr (según la dirección) > parado.
 // Si el modelo no tiene alguna (ej. una diagonal), usa la más parecida que sí tenga.
 function pickState(u, st) {
   const A = u.actions;
   if (st.dead && A.death) return 'death';
+  if (st.lobby && A.lobby) return 'lobby';
   if (st.air && A.jump) return 'jump';
-  if (!st.moving) return A.idle ? 'idle' : null;
   const key = locoKey(st.mx || 0, st.mz === undefined ? -1 : st.mz);
   const straight = key.startsWith('forward') ? 'forward' : key.startsWith('backward') ? 'backward' : key;
+  if (st.crouch && A.crouch) {
+    if (!st.moving) return 'crouch';
+    return ['crouch_' + key, 'crouch_' + straight, 'crouch'].find(k => A[k]);
+  }
+  if (!st.moving) return A.idle ? 'idle' : null;
   return [key, straight, 'run', 'forward', 'idle'].find(k => A[k]) || null;
 }
 
 // Anima al personaje cada frame.
-// st = { moving, air, dead, mx, mz, headYaw, headPitch }  (headYaw/headPitch: ver applyHeadLook)
+// st = { moving, air, dead, crouch, lobby, mx, mz, headYaw, headPitch }  (headYaw/headPitch: ver applyHeadLook)
 function animateAvatar(g, t, dt, st = {}) {
   const u = g.userData;
   if (u.limbs) {
     const swing = st.moving && !st.air ? Math.sin(t * 9 + u.phase) * 0.8 : 0;
     u.limbs.legL.rotation.x += (swing - u.limbs.legL.rotation.x) * 0.3;
     u.limbs.legR.rotation.x += (-swing - u.limbs.legR.rotation.x) * 0.3;
+    if (u.holder) u.holder.scale.y += ((st.crouch ? 0.72 : 1) - u.holder.scale.y) * 0.3;   // el muñeco de cajas se "encoge" al agacharse
   }
   if (u.mixer) {
+    // Quita el giro de cabeza del frame anterior ANTES de animar (ver applyHeadLook)
+    if (u.preLook) u.lookBones.forEach((b, i) => b.quaternion.copy(u.preLook[i]));
     const want = pickState(u, st);
     if (want !== u.state) {
       const prev = u.actions[u.state], next = u.actions[want];
@@ -714,11 +746,13 @@ const hudDefaults = {
   stick: { x: 14, y: 74, s: 130, o: 100 },
   fire: { x: 88, y: 70, s: 84, o: 90 },
   jump: { x: 77, y: 86, s: 60, o: 90 },
-  reload: { x: 94, y: 50, s: 56, o: 90 }
+  reload: { x: 94, y: 50, s: 56, o: 90 },
+  crouch: { x: 66, y: 86, s: 56, o: 90 }
 };
-const hudLabels = { stick: 'Joystick', fire: 'Disparo', jump: 'Salto', reload: 'Recarga' };
-const hudEls = { stick: $('stickBase'), fire: document.querySelector('[data-act=fire]'), jump: document.querySelector('[data-act=jump]'), reload: document.querySelector('[data-act=reload]') };
-let hudLayout = JSON.parse(localStorage.getItem('hudLayout') || 'null') || JSON.parse(JSON.stringify(hudDefaults));
+const hudLabels = { stick: 'Joystick', fire: 'Disparo', jump: 'Salto', reload: 'Recarga', crouch: 'Agacharse' };
+const hudEls = { stick: $('stickBase'), fire: document.querySelector('[data-act=fire]'), jump: document.querySelector('[data-act=jump]'), reload: document.querySelector('[data-act=reload]'), crouch: document.querySelector('[data-act=crouch]') };
+// Mezcla lo guardado con los valores por defecto (así los botones nuevos, como Agacharse, aparecen aunque ya tengas un HUD guardado)
+let hudLayout = Object.assign(JSON.parse(JSON.stringify(hudDefaults)), JSON.parse(localStorage.getItem('hudLayout') || 'null') || {});
 
 function placeEl(el, c) {
   el.style.left = c.x + '%';
@@ -835,6 +869,7 @@ document.querySelectorAll('.tbtn[data-act]').forEach(b => {
     if (b.dataset.act === 'fire') fireHeld = true;
     if (b.dataset.act === 'jump') jumpQueued = true;
     if (b.dataset.act === 'reload') reload();
+    if (b.dataset.act === 'crouch') toggleCrouch();
   });
   const up = () => { if (b.dataset.act === 'fire') fireHeld = false; };
   b.addEventListener('pointerup', up);
@@ -860,12 +895,13 @@ const endLook = e => { if (e.pointerId === lookPointer) lookPointer = null; };
 $('gameCanvas').addEventListener('pointerup', endLook);
 $('gameCanvas').addEventListener('pointercancel', endLook);
 
-// Teclado: Espacio = saltar, R = recargar, WASD = mover, Shift = correr.
+// Teclado: Espacio = saltar, R = recargar, C = agacharse, WASD = mover, Shift = correr.
 addEventListener('keydown', e => {
   keys[e.code] = true;
   if (mode !== 'game' || paused) return;
   if (e.code === 'Space') jumpQueued = true;
   if (e.code === 'KeyR') reload();
+  if (e.code === 'KeyC') toggleCrouch();
 });
 addEventListener('keyup', e => { keys[e.code] = false; });
 document.addEventListener('mousemove', e => {
@@ -943,7 +979,7 @@ function addRemote(p) {
   scene.add(group);
   // ry = hacia dónde mira (yaw), pitch = arriba/abajo, air = está en el aire.
   // bodyYaw = hacia dónde está girado el CUERPO; lookYaw/lookPitch = mirada suavizada. La cabeza gira la diferencia.
-  remotes.set(p.id, { group, team: p.team, tx: p.x, ty: p.y, tz: p.z, ry: p.ry || 0, pitch: 0, air: false, mx: 0, mz: -1, bodyYaw: p.ry || 0, lookYaw: p.ry || 0, lookPitch: 0, moving: false, dead: false });
+  remotes.set(p.id, { group, team: p.team, tx: p.x, ty: p.y, tz: p.z, ry: p.ry || 0, pitch: 0, air: false, crouch: false, mx: 0, mz: -1, bodyYaw: p.ry || 0, lookYaw: p.ry || 0, lookPitch: 0, moving: false, dead: false });
 }
 
 // Crea el renderer de la partida una sola vez, la primera vez que buscas partida.
@@ -995,6 +1031,7 @@ socket.on('denied', msg => { $('queueText').textContent = msg; });
 
 // El servidor encontró partida: llegan los jugadores, tu equipo y la meta. Coloca a todos y empieza.
 socket.on('start', data => {
+  crouching = false;
   myId = data.id;
   myTeam = data.team;
   teamScore = data.score;
@@ -1031,7 +1068,7 @@ socket.on('left', id => {
 socket.on('state', s => {
   const r = remotes.get(s.id);
   if (!r) return;
-  r.tx = s.x; r.ty = s.y; r.tz = s.z; r.ry = s.ry; r.pitch = s.pitch || 0; r.air = !!s.air; r.mx = s.mx || 0; r.mz = s.mz === undefined ? -1 : s.mz; r.moving = s.moving;
+  r.tx = s.x; r.ty = s.y; r.tz = s.z; r.ry = s.ry; r.pitch = s.pitch || 0; r.air = !!s.air; r.crouch = !!s.crouch; r.mx = s.mx || 0; r.mz = s.mz === undefined ? -1 : s.mz; r.moving = s.moving;
 });
 // Alguien disparó: dibuja su trazador y reproduce el sonido según la distancia.
 socket.on('shot', s => {
@@ -1252,7 +1289,8 @@ function updateGame(dt, now, t) {
   let mz = active ? (keys.KeyS ? 1 : 0) - (keys.KeyW ? 1 : 0) + stick.y : 0;
   const len = Math.hypot(mx, mz);
   if (len > 1) { mx /= len; mz /= len; }
-  const speed = keys.ShiftLeft ? 7.5 : 5;
+  if (me.dead) crouching = false;
+  const speed = crouching ? 2.5 : keys.ShiftLeft ? 7.5 : 5;   // agachado camina más lento
   // Convierte W/A/S/D o el joystick (relativos a donde miras) en movimiento en X/Z del mundo usando yaw
   const dx = (Math.cos(yaw) * mx + Math.sin(yaw) * mz) * speed * dt;
   const dz = (-Math.sin(yaw) * mx + Math.cos(yaw) * mz) * speed * dt;
@@ -1260,7 +1298,7 @@ function updateGame(dt, now, t) {
   const nz = Math.max(-48.5, Math.min(48.5, pos.z + dz));
   if (tryMove(nx, pos.z)) pos.x = nx;
   if (tryMove(pos.x, nz)) pos.z = nz;
-  if (jumpQueued && grounded && active) { vy = 7.8; grounded = false; }
+  if (jumpQueued && grounded && active) { vy = 7.8; grounded = false; crouching = false; }   // saltar te levanta
   jumpQueued = false;
   vy -= 22 * dt;
   pos.y += vy * dt;
@@ -1272,7 +1310,9 @@ function updateGame(dt, now, t) {
   $('crosshair').style.setProperty('--gap', 8 + spread * 3 + (len > 0 ? 4 : 0) + 'px');
 
   // La cámara está a la altura de los ojos de tu personaje (eyeHeight), o sea donde está su cabeza
-  camera.position.set(pos.x, pos.y + eyeHeight(), pos.z);
+  const eyeTarget = eyeHeight() * (crouching ? 0.68 : 1);
+  eyeCur = eyeCur ? eyeCur + (eyeTarget - eyeCur) * Math.min(1, dt * 12) : eyeTarget;
+  camera.position.set(pos.x, pos.y + eyeCur, pos.z);
   camera.rotation.set(pitch, yaw, 0);
   weaponContainer.position.set(calib.px, calib.py, calib.pz + kick);
   weaponContainer.rotation.set(calib.rx, calib.ry, calib.rz);
@@ -1291,16 +1331,16 @@ function updateGame(dt, now, t) {
     const wrap = a => Math.atan2(Math.sin(a), Math.cos(a));
     r.lookYaw += wrap(r.ry - r.lookYaw) * f;
     r.lookPitch += (r.pitch - r.lookPitch) * f;
-    // El cuerpo gira con la mirada si se mueve o salta; parado solo gira cuando la cabeza ya giró más de ~50°
-    // (y poco a poco se acomoda). Mientras tanto la cabeza aguanta el giro.
+    // Si se mueve o salta, el cuerpo gira con la mirada. Parado, el CUERPO se queda quieto y solo gira la CABEZA
+    // hacia donde mira; el cuerpo la sigue únicamente cuando la cabeza ya giró más de ~50°.
     const off = wrap(r.lookYaw - r.bodyYaw);
     const LIMIT = 0.9;
     if (r.moving || r.air) r.bodyYaw += off * Math.min(1, dt * 10);
     else if (Math.abs(off) > LIMIT) r.bodyYaw += (off - Math.sign(off) * LIMIT) * Math.min(1, dt * 10);
-    else r.bodyYaw += off * Math.min(1, dt * 1.5);
     r.group.rotation.y = r.bodyYaw;
     const headYaw = Math.max(-1.2, Math.min(1.2, wrap(r.lookYaw - r.bodyYaw)));
-    animateAvatar(r.group, t, dt, { moving: r.moving, air: r.air, dead: r.dead, mx: r.mx, mz: r.mz, headYaw, headPitch: Math.max(-1.2, Math.min(1.2, r.lookPitch)) });
+    setCrouchHitbox(r.group, r.crouch);
+    animateAvatar(r.group, t, dt, { moving: r.moving, air: r.air, dead: r.dead, crouch: r.crouch, mx: r.mx, mz: r.mz, headYaw, headPitch: Math.max(-1.2, Math.min(1.2, r.lookPitch)) });
   });
 
   for (let i = tracers.length - 1; i >= 0; i--) {
@@ -1314,7 +1354,7 @@ function updateGame(dt, now, t) {
 
   if (now - lastSend > 50 && myId && !me.dead) {
     lastSend = now;
-    socket.emit('state', { x: pos.x, y: pos.y, z: pos.z, ry: yaw, pitch, air: !grounded, mx: Math.round(mx * 100) / 100, mz: Math.round(mz * 100) / 100, moving: len > 0.1 });
+    socket.emit('state', { x: pos.x, y: pos.y, z: pos.z, ry: yaw, pitch, air: !grounded, mx: Math.round(mx * 100) / 100, mz: Math.round(mz * 100) / 100, crouch: crouching, moving: len > 0.1 });
   }
   let alive = me.dead ? 0 : 1;
   remotes.forEach(r => { if (!r.dead) alive++; });
@@ -1479,7 +1519,7 @@ function loop(now) {
   if (mode === 'lobby') {
     if (!draggingLobby) lobbySpin += dt * 0.4;
     lobbyAvatar.rotation.y = lobbySpin;
-    animateAvatar(lobbyAvatar, t, dt);
+    animateAvatar(lobbyAvatar, t, dt, { lobby: true });
     ring.rotation.z += dt;
     lobbyRenderer.render(lobbyScene, lobbyCam);
   } else if (renderer) updateGame(dt, now, t);
